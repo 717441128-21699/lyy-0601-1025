@@ -10,7 +10,11 @@ import {
   ReconciliationGroupKey,
   ReconciliationGroupItem,
   DetailedReconciliation,
-  FinancialSummary
+  FinancialSummary,
+  CsvExportOptions,
+  CsvExportResult,
+  CsvExportType,
+  ParticipantRole
 } from '../types';
 import { OrderManager } from './OrderManager';
 import { ParticipantManager } from './ParticipantManager';
@@ -27,6 +31,19 @@ export class ReconciliationManager {
 
   private roundTo(value: number, decimals: number = 2): number {
     return Number(Math.round(Number(value + 'e' + decimals)) + 'e-' + decimals);
+  }
+
+  private formatCsvValue(value: string | number | undefined | null): string {
+    if (value === undefined || value === null) return '';
+    const str = String(value);
+    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  }
+
+  private formatAmountCsv(value: number): string {
+    return this.roundTo(value).toFixed(2);
   }
 
   private validateDateRange(startDate: Date, endDate: Date): SharingError | null {
@@ -89,6 +106,16 @@ export class ReconciliationManager {
     if (key.batchId) return `批次: ${key.batchId}`;
     if (key.status) return `状态: ${key.status}`;
     return '其他';
+  }
+
+  private calculateTotalDeduction(orders: SharingOrder[]): number {
+    let total = 0;
+    for (const order of orders) {
+      if (order.previewResult) {
+        total += order.previewResult.totalDeduction;
+      }
+    }
+    return this.roundTo(total);
   }
 
   getBatchSummary(
@@ -243,7 +270,7 @@ export class ReconciliationManager {
       return {
         success: false,
         error: {
-          code: ErrorCode.BATCH_NOT_FOUND,
+          code: ErrorCode.NO_DATA,
           message: '指定条件下无订单数据',
           details: {
             startDate: startDate.toLocaleDateString(),
@@ -408,6 +435,51 @@ export class ReconciliationManager {
             productName: order.productName
           });
         }
+      } else if (groupBy === ReconciliationGroupBy.ROLE && order.previewResult) {
+        for (const result of order.previewResult.participantResults) {
+          const participant = this.participantManager.getParticipant(result.participantId);
+          const role = participant?.role || ParticipantRole.OTHER;
+          const groupKey = role;
+
+          let group = groupMap.get(groupKey);
+          if (!group) {
+            group = {
+              groupKey: { role },
+              groupName: `角色: ${role}`,
+              orderCount: 0,
+              totalAmount: 0,
+              totalChannelFee: 0,
+              totalServiceFee: 0,
+              totalDistributable: 0,
+              totalPreTax: 0,
+              totalTax: 0,
+              totalAfterTax: 0,
+              totalDeduction: 0,
+              orders: []
+            };
+            groupMap.set(groupKey, group);
+          }
+
+          group.orderCount += 1;
+          group.totalAmount = this.roundTo(group.totalAmount + order.totalAmount * (result.ratio / 100));
+          group.totalChannelFee = this.roundTo(group.totalChannelFee + order.channelFee * (result.ratio / 100));
+          group.totalServiceFee = this.roundTo(group.totalServiceFee + order.serviceFee * (result.ratio / 100));
+          group.totalDistributable = this.roundTo(group.totalDistributable + order.distributableAmount * (result.ratio / 100));
+          group.totalPreTax = this.roundTo(group.totalPreTax + result.preTaxAmount);
+          group.totalTax = this.roundTo(group.totalTax + result.taxAmount);
+          group.totalAfterTax = this.roundTo(group.totalAfterTax + result.afterTaxAmount);
+          group.totalDeduction = this.roundTo(group.totalDeduction + result.totalDeduction);
+
+          group.orders.push({
+            orderId: order.orderId,
+            orderAmount: this.roundTo(order.totalAmount * (result.ratio / 100)),
+            preTaxAmount: result.preTaxAmount,
+            taxAmount: result.taxAmount,
+            afterTaxAmount: result.afterTaxAmount,
+            status: order.status,
+            productName: order.productName
+          });
+        }
       } else {
         const key = this.getGroupKey(order, groupBy);
         const keyStr = JSON.stringify(key);
@@ -457,14 +529,14 @@ export class ReconciliationManager {
     }
 
     const groups = Array.from(groupMap.values());
+    const totalDeduction = groups.reduce((s, g) => s + g.totalDeduction, 0);
 
     const verificationDetails: string[] = [];
     let amountMatches = true;
     let taxMatches = true;
 
     const groupsTotalAfterTax = groups.reduce((s, g) => s + g.totalAfterTax, 0);
-    const groupsTotalDeduction = groups.reduce((s, g) => s + g.totalDeduction, 0);
-    const expectedAfterTax = summary.totalDistributable - groupsTotalDeduction - summary.totalTax;
+    const expectedAfterTax = summary.totalDistributable - totalDeduction - summary.totalTax;
     if (Math.abs(groupsTotalAfterTax - expectedAfterTax) > 0.01) {
       amountMatches = false;
       verificationDetails.push(
@@ -484,7 +556,16 @@ export class ReconciliationManager {
       verificationDetails.push('分组税额合计与汇总税额一致');
     }
 
-    const financialSummaryText = this.generateFinancialSummaryText(summary, groups, groupBy);
+    const participantAfterTaxTotal = summary.participantBreakdown.reduce((s, p) => s + p.totalAfterTax, 0);
+    if (Math.abs(groupsTotalAfterTax - participantAfterTaxTotal) > 0.01) {
+      verificationDetails.push(
+        `分组税后合计(${groupsTotalAfterTax.toFixed(2)})与参与方税后应付合计(${participantAfterTaxTotal.toFixed(2)})差异 ${(groupsTotalAfterTax - participantAfterTaxTotal).toFixed(2)}`
+      );
+    } else {
+      verificationDetails.push('分组税后合计与参与方税后应付合计一致');
+    }
+
+    const financialSummaryText = this.generateFinancialSummaryText(summary, groups, groupBy, totalDeduction);
 
     const result: DetailedReconciliation = {
       summary,
@@ -504,10 +585,13 @@ export class ReconciliationManager {
   private generateFinancialSummaryText(
     summary: ReconciliationSummary,
     groups: ReconciliationGroupItem[],
-    groupBy: ReconciliationGroupBy
+    groupBy: ReconciliationGroupBy,
+    totalDeduction: number
   ): string {
     const lines: string[] = [];
-    const width = 50;
+    const width = 55;
+    const actualPayment = summary.totalDistributable - totalDeduction - summary.totalTax;
+    const participantAfterTaxTotal = summary.participantBreakdown.reduce((s, p) => s + p.totalAfterTax, 0);
 
     lines.push('='.repeat(width));
     lines.push('数据要素收益分账 - 财务对账摘要');
@@ -522,10 +606,18 @@ export class ReconciliationManager {
     lines.push('-'.repeat(width));
     lines.push(generateSummaryLine('订单总数', summary.totalOrders, width));
     lines.push(generateSummaryLine('产品金额合计', summary.totalAmount, width));
-    lines.push(generateSummaryLine('渠道费合计', summary.totalChannelFee, width));
-    lines.push(generateSummaryLine('服务费合计', summary.totalServiceFee, width));
+    lines.push(generateSummaryLine('减：渠道费合计', summary.totalChannelFee, width));
+    lines.push(generateSummaryLine('减：服务费合计', summary.totalServiceFee, width));
     lines.push(generateSummaryLine('可分配金额合计', summary.totalDistributable, width));
-    lines.push(generateSummaryLine('税额合计', summary.totalTax, width));
+    if (totalDeduction > 0) {
+      lines.push(generateSummaryLine('减：固定扣减合计', totalDeduction, width));
+    }
+    lines.push(generateSummaryLine('减：税额合计', summary.totalTax, width));
+    lines.push('='.repeat(width));
+    lines.push(generateSummaryLine('实付金额合计', actualPayment, width));
+    lines.push('='.repeat(width));
+    lines.push(generateSummaryLine('参与方税后应付合计', participantAfterTaxTotal, width));
+    lines.push(generateSummaryLine('差异', actualPayment - participantAfterTaxTotal, width));
     lines.push('');
 
     lines.push('-'.repeat(width));
@@ -555,7 +647,7 @@ export class ReconciliationManager {
       lines.push('  ' + generateSummaryLine('订单数', pb.orderCount, width - 2));
       lines.push('  ' + generateSummaryLine('税前合计', pb.totalPreTax, width - 2));
       lines.push('  ' + generateSummaryLine('税额合计', pb.totalTax, width - 2));
-      lines.push('  ' + generateSummaryLine('税后合计', pb.totalAfterTax, width - 2));
+      lines.push('  ' + generateSummaryLine('税后应付', pb.totalAfterTax, width - 2));
     }
 
     lines.push('');
@@ -590,18 +682,32 @@ export class ReconciliationManager {
 
   generateFinancialSummary(
     summary: ReconciliationSummary,
-    title: string = '数据要素收益分账对账'
+    title: string = '数据要素收益分账对账',
+    orders?: SharingOrder[]
   ): FinancialSummary {
     const period = `${summary.startDate.toLocaleDateString()} 至 ${summary.endDate.toLocaleDateString()}`;
+    const relevantOrders = orders || this.orderManager.getAllOrders().filter(
+      o => o.createdAt >= summary.startDate && o.createdAt <= summary.endDate
+    );
+    const totalDeduction = this.calculateTotalDeduction(relevantOrders);
+    const actualPayment = summary.totalDistributable - totalDeduction - summary.totalTax;
+    const participantAfterTaxTotal = summary.participantBreakdown.reduce((s, p) => s + p.totalAfterTax, 0);
 
     const lines: FinancialSummary['lines'] = [
       { label: '产品金额合计', amount: summary.totalAmount },
       { label: '减：渠道费合计', amount: summary.totalChannelFee, indent: 2 },
       { label: '减：服务费合计', amount: summary.totalServiceFee, indent: 2 },
-      { label: '可分配金额合计', amount: summary.totalDistributable },
-      { label: '减：税额合计', amount: summary.totalTax, indent: 2 },
-      { label: '实付金额合计', amount: summary.totalDistributable - summary.totalTax }
+      { label: '可分配金额合计', amount: summary.totalDistributable }
     ];
+
+    if (totalDeduction > 0) {
+      lines.push({ label: '减：固定扣减合计', amount: totalDeduction, indent: 2 });
+    }
+
+    lines.push({ label: '减：税额合计', amount: summary.totalTax, indent: 2 });
+    lines.push({ label: '实付金额合计', amount: actualPayment });
+    lines.push({ label: '其中：参与方税后应付合计', amount: participantAfterTaxTotal, indent: 2 });
+    lines.push({ label: '差异', amount: actualPayment - participantAfterTaxTotal, indent: 2 });
 
     for (const pb of summary.participantBreakdown) {
       lines.push({ label: '', amount: 0 });
@@ -620,8 +726,168 @@ export class ReconciliationManager {
       title,
       period,
       lines,
-      totalLine: { label: '实付金额合计', amount: summary.totalDistributable - summary.totalTax },
+      totalLine: { label: '实付金额合计', amount: actualPayment },
       footer
+    };
+  }
+
+  exportToCsv(
+    startDate: Date,
+    endDate: Date,
+    options: CsvExportOptions,
+    batchId?: string
+  ): { success: boolean; result?: CsvExportResult; error?: SharingError } {
+    const dateError = this.validateDateRange(startDate, endDate);
+    if (dateError) {
+      return { success: false, error: dateError };
+    }
+
+    const opt: Required<CsvExportOptions> = {
+      type: options.type,
+      includeHeader: options.includeHeader !== false,
+      delimiter: options.delimiter || ',',
+      emptyMessage: options.emptyMessage || '指定条件下无数据'
+    };
+
+    const orders = this.orderManager
+      .getAllOrders()
+      .filter((o) => o.createdAt >= startDate && o.createdAt <= endDate)
+      .filter((o) => !batchId || o.batchId === batchId);
+
+    if (orders.length === 0) {
+      return {
+        success: true,
+        result: {
+          content: opt.emptyMessage,
+          rowCount: 0,
+          type: opt.type,
+          generatedAt: new Date()
+        }
+      };
+    }
+
+    let content = '';
+    let rowCount = 0;
+
+    if (opt.type === CsvExportType.ORDER_LEVEL) {
+      const headers = [
+        '订单号',
+        '批次号',
+        '产品ID',
+        '产品名称',
+        '订单金额',
+        '渠道费',
+        '服务费',
+        '可分配金额',
+        '税额',
+        '扣减合计',
+        '实付金额',
+        '结算周期',
+        '订单状态',
+        '创建时间',
+        '确认时间',
+        '结算时间',
+        '备注'
+      ];
+
+      if (opt.includeHeader) {
+        content += headers.map(h => this.formatCsvValue(h)).join(opt.delimiter) + '\n';
+      }
+
+      for (const order of orders) {
+        const totalDeduction = order.previewResult?.totalDeduction || 0;
+        const totalTax = order.previewResult?.totalTax || 0;
+        const actualPayment = order.distributableAmount - totalDeduction - totalTax;
+
+        const row = [
+          order.orderId,
+          order.batchId || '',
+          order.productId,
+          order.productName,
+          this.formatAmountCsv(order.totalAmount),
+          this.formatAmountCsv(order.channelFee),
+          this.formatAmountCsv(order.serviceFee),
+          this.formatAmountCsv(order.distributableAmount),
+          this.formatAmountCsv(totalTax),
+          this.formatAmountCsv(totalDeduction),
+          this.formatAmountCsv(actualPayment),
+          order.settlementCycle,
+          order.status,
+          order.createdAt.toISOString(),
+          order.confirmedAt?.toISOString() || '',
+          order.settledAt?.toISOString() || '',
+          order.remarks || ''
+        ];
+
+        content += row.map(v => this.formatCsvValue(v)).join(opt.delimiter) + '\n';
+        rowCount++;
+      }
+    } else {
+      const headers = [
+        '订单号',
+        '产品名称',
+        '参与方ID',
+        '参与方名称',
+        '参与方角色',
+        '分配比例',
+        '基础金额',
+        '扣减项合计',
+        '税前金额',
+        '税率',
+        '税额',
+        '税后金额',
+        '最终应付',
+        '订单状态',
+        '备注'
+      ];
+
+      if (opt.includeHeader) {
+        content += headers.map(h => this.formatCsvValue(h)).join(opt.delimiter) + '\n';
+      }
+
+      for (const order of orders) {
+        if (!order.previewResult) {
+          continue;
+        }
+
+        for (const result of order.previewResult.participantResults) {
+          const participant = this.participantManager.getParticipant(result.participantId);
+          const row = [
+            order.orderId,
+            order.productName,
+            result.participantId,
+            result.participantName,
+            participant?.role || '',
+            `${result.ratio}%`,
+            this.formatAmountCsv(result.baseAmount),
+            this.formatAmountCsv(result.totalDeduction),
+            this.formatAmountCsv(result.preTaxAmount),
+            `${result.taxRate}%`,
+            this.formatAmountCsv(result.taxAmount),
+            this.formatAmountCsv(result.afterTaxAmount),
+            this.formatAmountCsv(result.finalAmount),
+            order.status,
+            result.remarks || ''
+          ];
+
+          content += row.map(v => this.formatCsvValue(v)).join(opt.delimiter) + '\n';
+          rowCount++;
+        }
+      }
+
+      if (rowCount === 0) {
+        content = opt.emptyMessage;
+      }
+    }
+
+    return {
+      success: true,
+      result: {
+        content,
+        rowCount,
+        type: opt.type,
+        generatedAt: new Date()
+      }
     };
   }
 

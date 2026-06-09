@@ -26,7 +26,9 @@ export enum ErrorCode {
   PARTICIPANT_NOT_FOUND = 'PARTICIPANT_NOT_FOUND',
   BATCH_NOT_FOUND = 'BATCH_NOT_FOUND',
   CALCULATION_ERROR = 'CALCULATION_ERROR',
-  INVALID_PARAMETER = 'INVALID_PARAMETER'
+  INVALID_PARAMETER = 'INVALID_PARAMETER',
+  IDEMPOTENT_BATCH_EXISTS = 'IDEMPOTENT_BATCH_EXISTS',
+  NO_DATA = 'NO_DATA'
 }
 
 export interface Participant {
@@ -179,40 +181,12 @@ export interface ReconciliationSummary {
   generatedAt: Date;
 }
 
-export interface BatchConfirmRequest {
-  orderIds?: string[];
-  batchId?: string;
-  operator?: string;
-  confirmRemark?: string;
-}
-
 export enum BatchConfirmCategory {
   SUCCESS = 'SUCCESS',
   DUPLICATE = 'DUPLICATE',
   CANCELLED = 'CANCELLED',
   FAILED = 'FAILED',
   NOT_FOUND = 'NOT_FOUND'
-}
-
-export interface BatchConfirmItemResult {
-  orderId: string;
-  success: boolean;
-  finalStatus: SharingStatus;
-  category: BatchConfirmCategory;
-  errorMessage?: string;
-  error?: SharingError;
-  confirmedAt?: Date;
-}
-
-export interface BatchConfirmResult {
-  batchId?: string;
-  totalCount: number;
-  successCount: number;
-  failedCount: number;
-  items: BatchConfirmItemResult[];
-  groupedResults: Record<BatchConfirmCategory, BatchConfirmItemResult[]>;
-  operator?: string;
-  completedAt: Date;
 }
 
 export enum ReconciliationGroupBy {
@@ -280,4 +254,81 @@ export interface FinancialSummary {
     amount: number;
   };
   footer?: string[];
+}
+
+export enum OperationType {
+  REGISTER = 'REGISTER',
+  PREVIEW = 'PREVIEW',
+  CONFIRM = 'CONFIRM',
+  CANCEL = 'CANCEL',
+  RECALCULATE = 'RECALCULATE',
+  SETTLE = 'SETTLE',
+  UPDATE_CONFIG = 'UPDATE_CONFIG'
+}
+
+export interface AuditLogEntry {
+  logId: string;
+  orderId: string;
+  operationType: OperationType;
+  operator?: string;
+  operationTime: Date;
+  previousStatus: SharingStatus;
+  newStatus: SharingStatus;
+  remarks?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface AuditLogQueryResult {
+  orderId: string;
+  logs: AuditLogEntry[];
+}
+
+export interface BatchConfirmRequest {
+  orderIds?: string[];
+  batchId?: string;
+  idempotentKey?: string;
+  operator?: string;
+  confirmRemark?: string;
+}
+
+export interface BatchConfirmItemResult {
+  orderId: string;
+  success: boolean;
+  finalStatus: SharingStatus | 'NOT_FOUND';
+  category: BatchConfirmCategory;
+  errorMessage?: string;
+  error?: SharingError;
+  confirmedAt?: Date;
+}
+
+export interface BatchConfirmResult {
+  batchId?: string;
+  idempotentKey?: string;
+  isIdempotent: boolean;
+  totalCount: number;
+  successCount: number;
+  failedCount: number;
+  items: BatchConfirmItemResult[];
+  groupedResults: Record<BatchConfirmCategory, BatchConfirmItemResult[]>;
+  operator?: string;
+  completedAt: Date;
+}
+
+export enum CsvExportType {
+  ORDER_LEVEL = 'ORDER_LEVEL',
+  PARTICIPANT_LEVEL = 'PARTICIPANT_LEVEL'
+}
+
+export interface CsvExportOptions {
+  type: CsvExportType;
+  includeHeader?: boolean;
+  delimiter?: string;
+  emptyMessage?: string;
+}
+
+export interface CsvExportResult {
+  content: string;
+  rowCount: number;
+  type: CsvExportType;
+  generatedAt: Date;
 }

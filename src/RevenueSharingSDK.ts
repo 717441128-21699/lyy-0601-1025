@@ -16,12 +16,17 @@ import {
   BatchConfirmResult,
   ReconciliationGroupBy,
   DetailedReconciliation,
-  FinancialSummary
+  FinancialSummary,
+  AuditLogEntry,
+  CsvExportOptions,
+  CsvExportResult,
+  CsvExportType
 } from './types';
 import { SharingCalculator } from './engine/SharingCalculator';
 import { ParticipantManager } from './managers/ParticipantManager';
 import { OrderManager } from './managers/OrderManager';
 import { ReconciliationManager } from './managers/ReconciliationManager';
+import { AuditLogManager } from './managers/AuditLogManager';
 
 export interface SDKOptions {
   defaultTaxRate?: number;
@@ -31,6 +36,7 @@ export interface SDKOptions {
 export class RevenueSharingSDK {
   private calculator: SharingCalculator;
   private participantManager: ParticipantManager;
+  private auditLogManager: AuditLogManager;
   private orderManager: OrderManager;
   private reconciliationManager: ReconciliationManager;
   private options: SDKOptions;
@@ -44,7 +50,12 @@ export class RevenueSharingSDK {
 
     this.calculator = new SharingCalculator();
     this.participantManager = new ParticipantManager();
-    this.orderManager = new OrderManager(this.calculator, this.participantManager);
+    this.auditLogManager = new AuditLogManager();
+    this.orderManager = new OrderManager(
+      this.calculator,
+      this.participantManager,
+      this.auditLogManager
+    );
     this.reconciliationManager = new ReconciliationManager(
       this.orderManager,
       this.participantManager
@@ -172,8 +183,8 @@ export class RevenueSharingSDK {
     return this.failure(result.error!);
   }
 
-  markAsSettled(orderId: string): SharingResponse<SharingOrder> {
-    const result = this.orderManager.markAsSettled(orderId);
+  markAsSettled(orderId: string, operator?: string): SharingResponse<SharingOrder> {
+    const result = this.orderManager.markAsSettled(orderId, operator);
     if (result.success && result.order) {
       return this.success(result.order);
     }
@@ -222,13 +233,30 @@ export class RevenueSharingSDK {
 
   updateOrderParticipantConfigs(
     orderId: string,
-    participantConfigs: ParticipantConfig[]
+    participantConfigs: ParticipantConfig[],
+    operator?: string
   ): SharingResponse<SharingOrder> {
-    const result = this.orderManager.updateOrderParticipantConfigs(orderId, participantConfigs);
+    const result = this.orderManager.updateOrderParticipantConfigs(
+      orderId,
+      participantConfigs,
+      operator
+    );
     if (result.success && result.order) {
       return this.success(result.order);
     }
     return this.failure(result.error!);
+  }
+
+  getAuditLogs(orderId: string): SharingResponse<AuditLogEntry[]> {
+    const result = this.orderManager.getAuditLogs(orderId);
+    if (result.success && result.logs) {
+      return this.success(result.logs);
+    }
+    return this.failure(result.error!);
+  }
+
+  getAllAuditLogs(): SharingResponse<AuditLogEntry[]> {
+    return this.success(this.orderManager.getAllAuditLogs());
   }
 
   getBatchSummary(batchId: string): SharingResponse<BatchSummary> {
@@ -283,6 +311,24 @@ export class RevenueSharingSDK {
   ): SharingResponse<FinancialSummary> {
     const result = this.reconciliationManager.generateFinancialSummary(summary, title);
     return this.success(result);
+  }
+
+  exportToCsv(
+    startDate: Date,
+    endDate: Date,
+    options: CsvExportOptions,
+    batchId?: string
+  ): SharingResponse<CsvExportResult> {
+    const result = this.reconciliationManager.exportToCsv(
+      startDate,
+      endDate,
+      options,
+      batchId
+    );
+    if (result.success && result.result) {
+      return this.success(result.result);
+    }
+    return this.failure(result.error!);
   }
 
   calculateSharing(

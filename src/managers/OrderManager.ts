@@ -11,20 +11,29 @@ import {
   BatchConfirmResult,
   BatchConfirmItemResult,
   BatchConfirmCategory,
-  ParticipantConfig
+  ParticipantConfig,
+  OperationType,
+  AuditLogEntry
 } from '../types';
 import { SharingCalculator } from '../engine/SharingCalculator';
 import { ParticipantManager } from './ParticipantManager';
+import { AuditLogManager } from './AuditLogManager';
 import { deepClone, validateAmount, validateNumber } from '../utils';
 
 export class OrderManager {
   private orders: Map<string, SharingOrder> = new Map();
   private calculator: SharingCalculator;
   private participantManager: ParticipantManager;
+  private auditLogManager: AuditLogManager;
 
-  constructor(calculator: SharingCalculator, participantManager: ParticipantManager) {
+  constructor(
+    calculator: SharingCalculator,
+    participantManager: ParticipantManager,
+    auditLogManager: AuditLogManager
+  ) {
     this.calculator = calculator;
     this.participantManager = participantManager;
+    this.auditLogManager = auditLogManager;
   }
 
   private validateRegisterRequest(request: RegisterOrderRequest): SharingError | null {
@@ -102,6 +111,26 @@ export class OrderManager {
     return null;
   }
 
+  private addAuditLog(
+    orderId: string,
+    operationType: OperationType,
+    previousStatus: SharingStatus,
+    newStatus: SharingStatus,
+    operator?: string,
+    remarks?: string,
+    details?: Record<string, unknown>
+  ): AuditLogEntry {
+    return this.auditLogManager.addLog(
+      orderId,
+      operationType,
+      previousStatus,
+      newStatus,
+      operator,
+      remarks,
+      details
+    );
+  }
+
   registerOrder(
     request: RegisterOrderRequest
   ): { success: boolean; order?: SharingOrder; error?: SharingError } {
@@ -140,6 +169,20 @@ export class OrderManager {
     };
 
     this.orders.set(request.orderId, order);
+
+    this.addAuditLog(
+      request.orderId,
+      OperationType.REGISTER,
+      SharingStatus.PENDING,
+      SharingStatus.PENDING,
+      undefined,
+      request.remarks,
+      {
+        totalAmount: request.totalAmount,
+        productName: request.productName
+      }
+    );
+
     return { success: true, order: deepClone(order) };
   }
 
@@ -169,6 +212,8 @@ export class OrderManager {
       };
     }
 
+    const previousStatus = order.status;
+
     const { result, error } = this.calculator.calculate(
       order.orderId,
       order.totalAmount,
@@ -185,6 +230,19 @@ export class OrderManager {
 
     order.previewResult = deepClone(result!);
     order.status = SharingStatus.PREVIEWED;
+
+    this.addAuditLog(
+      orderId,
+      OperationType.PREVIEW,
+      previousStatus,
+      SharingStatus.PREVIEWED,
+      undefined,
+      undefined,
+      {
+        distributableAmount: result!.distributableAmount,
+        totalTax: result!.totalTax
+      }
+    );
 
     return { success: true, result: deepClone(result!) };
   }
@@ -223,6 +281,8 @@ export class OrderManager {
       };
     }
 
+    const previousStatus = order.status;
+
     if (!order.previewResult) {
       const previewResult = this.previewSharing(order.orderId);
       if (!previewResult.success || !previewResult.result) {
@@ -244,6 +304,15 @@ export class OrderManager {
         ? `${order.remarks}; ${confirmRemark}`
         : confirmRemark;
     }
+
+    this.addAuditLog(
+      order.orderId,
+      OperationType.CONFIRM,
+      previousStatus,
+      SharingStatus.CONFIRMED,
+      operator,
+      confirmRemark
+    );
 
     return {
       orderId: order.orderId,
@@ -312,6 +381,18 @@ export class OrderManager {
       };
     }
 
+    if (request.idempotentKey && typeof request.idempotentKey === 'string' && request.idempotentKey.trim() !== '') {
+      const existingResult = this.auditLogManager.getIdempotentResult(request.idempotentKey);
+      if (existingResult) {
+        const resultWithFlag: BatchConfirmResult = {
+          ...existingResult,
+          idempotentKey: request.idempotentKey,
+          isIdempotent: true
+        };
+        return { success: true, result: deepClone(resultWithFlag) };
+      }
+    }
+
     let orderIdsToConfirm: string[] = [];
 
     if (request.orderIds && Array.isArray(request.orderIds)) {
@@ -369,7 +450,7 @@ export class OrderManager {
         const item: BatchConfirmItemResult = {
           orderId,
           success: false,
-          finalStatus: SharingStatus.CANCELLED,
+          finalStatus: 'NOT_FOUND',
           category: BatchConfirmCategory.NOT_FOUND,
           errorMessage: `订单 ${orderId} 不存在`
         };
@@ -392,6 +473,8 @@ export class OrderManager {
 
     const batchResult: BatchConfirmResult = {
       batchId: request.batchId,
+      idempotentKey: request.idempotentKey,
+      isIdempotent: false,
       totalCount: orderIdsToConfirm.length,
       successCount,
       failedCount,
@@ -400,6 +483,10 @@ export class OrderManager {
       operator: request.operator,
       completedAt: new Date()
     };
+
+    if (request.idempotentKey && typeof request.idempotentKey === 'string' && request.idempotentKey.trim() !== '') {
+      this.auditLogManager.saveIdempotentResult(request.idempotentKey, batchResult);
+    }
 
     return { success: true, result: deepClone(batchResult) };
   }
@@ -474,11 +561,21 @@ export class OrderManager {
       };
     }
 
+    const previousStatus = order.status;
     order.status = SharingStatus.CANCELLED;
     order.cancelledAt = new Date();
     order.remarks = order.remarks
       ? `${order.remarks}; 取消原因: ${request.cancelReason}`
       : `取消原因: ${request.cancelReason}`;
+
+    this.addAuditLog(
+      request.orderId,
+      OperationType.CANCEL,
+      previousStatus,
+      SharingStatus.CANCELLED,
+      request.operator,
+      request.cancelReason
+    );
 
     return { success: true, order: deepClone(order) };
   }
@@ -520,6 +617,8 @@ export class OrderManager {
       };
     }
 
+    const previousStatus = order.status;
+
     const { result, error } = this.calculator.calculate(
       order.orderId,
       order.totalAmount,
@@ -537,10 +636,23 @@ export class OrderManager {
     order.previewResult = deepClone(result!);
     order.status = SharingStatus.RECALCULATED;
 
+    this.addAuditLog(
+      orderId,
+      OperationType.RECALCULATE,
+      previousStatus,
+      SharingStatus.RECALCULATED,
+      undefined,
+      undefined,
+      {
+        distributableAmount: result!.distributableAmount,
+        totalTax: result!.totalTax
+      }
+    );
+
     return { success: true, result: deepClone(result!) };
   }
 
-  markAsSettled(orderId: string): { success: boolean; order?: SharingOrder; error?: SharingError } {
+  markAsSettled(orderId: string, operator?: string): { success: boolean; order?: SharingOrder; error?: SharingError } {
     if (!orderId || typeof orderId !== 'string' || orderId.trim() === '') {
       return {
         success: false,
@@ -575,8 +687,17 @@ export class OrderManager {
       };
     }
 
+    const previousStatus = order.status;
     order.status = SharingStatus.SETTLED;
     order.settledAt = new Date();
+
+    this.addAuditLog(
+      orderId,
+      OperationType.SETTLE,
+      previousStatus,
+      SharingStatus.SETTLED,
+      operator
+    );
 
     return { success: true, order: deepClone(order) };
   }
@@ -631,7 +752,8 @@ export class OrderManager {
 
   updateOrderParticipantConfigs(
     orderId: string,
-    participantConfigs: ParticipantConfig[]
+    participantConfigs: ParticipantConfig[],
+    operator?: string
   ): { success: boolean; order?: SharingOrder; error?: SharingError } {
     if (!orderId || typeof orderId !== 'string' || orderId.trim() === '') {
       return {
@@ -686,10 +808,33 @@ export class OrderManager {
       return { success: false, error: configError };
     }
 
+    const previousStatus = order.status;
+    const oldConfigs = JSON.stringify(order.participantConfigs);
     order.participantConfigs = deepClone(participantConfigs);
     order.previewResult = undefined;
     order.status = SharingStatus.PENDING;
 
+    this.addAuditLog(
+      orderId,
+      OperationType.UPDATE_CONFIG,
+      previousStatus,
+      SharingStatus.PENDING,
+      operator,
+      '更新参与方配置',
+      {
+        oldConfigs: JSON.parse(oldConfigs),
+        newConfigs: participantConfigs
+      }
+    );
+
     return { success: true, order: deepClone(order) };
+  }
+
+  getAuditLogs(orderId: string): { success: boolean; logs?: AuditLogEntry[]; error?: SharingError } {
+    return this.auditLogManager.getLogs(orderId);
+  }
+
+  getAllAuditLogs(): AuditLogEntry[] {
+    return this.auditLogManager.getAllLogs();
   }
 }

@@ -1,4 +1,4 @@
-import { RevenueSharingSDK, ParticipantRole, SharingStatus, ErrorCode, ReconciliationGroupBy, BatchConfirmCategory } from '../src';
+import { RevenueSharingSDK, ParticipantRole, SharingStatus, ErrorCode, ReconciliationGroupBy, BatchConfirmCategory, CsvExportType } from '../src';
 
 const sdk = new RevenueSharingSDK();
 
@@ -551,11 +551,198 @@ if (!emptyBatchTest.success) {
 }
 console.log();
 
+console.log('--- 19. 审计日志测试 ---');
+const auditOrderId = 'AUDIT_TEST_001';
+sdk.registerOrder({
+  orderId: auditOrderId,
+  productId: 'TEST',
+  productName: '审计日志测试订单',
+  totalAmount: 5000,
+  channelFee: 0,
+  serviceFee: 0,
+  participantConfigs: [
+    { participantId: 'P001', ratio: 60 },
+    { participantId: 'P002', ratio: 40 }
+  ],
+  settlementCycle: 'T+7'
+});
+sdk.previewSharing(auditOrderId);
+sdk.confirmSharing({ orderId: auditOrderId, operator: 'audit_admin', confirmRemark: '审计测试确认' });
+sdk.cancelSharing({ orderId: auditOrderId, operator: 'audit_operator', cancelReason: '审计测试取消' });
+
+const auditLogs = sdk.getAuditLogs(auditOrderId);
+if (auditLogs.success && auditLogs.data) {
+  console.log(`  订单 ${auditOrderId} 的审计日志 (${auditLogs.data.length} 条):`);
+  auditLogs.data.forEach((log, index) => {
+    console.log(`    ${index + 1}. [${log.operationTime.toLocaleTimeString()}] ${log.operationType}`);
+    console.log(`       操作人: ${log.operator || '未指定'}, 状态: ${log.previousStatus} → ${log.newStatus}`);
+    if (log.remarks) console.log(`       备注: ${log.remarks}`);
+  });
+}
+console.log();
+
+console.log('--- 20. 幂等批次号测试 ---');
+const idempotentKey = 'IDEMPOTENT_BATCH_001';
+const idemOrderIds = ['IDEM_ORD_1', 'IDEM_ORD_2', 'IDEM_ORD_3'];
+for (const oid of idemOrderIds) {
+  sdk.registerOrder({
+    orderId: oid,
+    productId: 'TEST',
+    productName: '幂等测试订单',
+    totalAmount: 2000,
+    channelFee: 0,
+    serviceFee: 0,
+    participantConfigs: [
+      { participantId: 'P001', ratio: 60 },
+      { participantId: 'P002', ratio: 40 }
+    ],
+    settlementCycle: 'T+7'
+  });
+  sdk.previewSharing(oid);
+}
+
+console.log('  20.1 第一次提交批量确认:');
+const firstResult = sdk.batchConfirmSharing({
+  orderIds: idemOrderIds,
+  idempotentKey,
+  operator: 'idem_admin',
+  confirmRemark: '幂等测试'
+});
+if (firstResult.success && firstResult.data) {
+  console.log(`    幂等标记: ${firstResult.data.isIdempotent}, 成功: ${firstResult.data.successCount}笔`);
+}
+
+console.log('  20.2 重复提交相同幂等号:');
+const secondResult = sdk.batchConfirmSharing({
+  orderIds: idemOrderIds,
+  idempotentKey,
+  operator: 'idem_admin',
+  confirmRemark: '幂等测试'
+});
+if (secondResult.success && secondResult.data) {
+  console.log(`    幂等标记: ${secondResult.data.isIdempotent}, 成功: ${secondResult.data.successCount}笔`);
+  console.log(`    ✅ 幂等生效: ${secondResult.data.isIdempotent ? '返回缓存结果' : '异常'}`);
+}
+console.log();
+
+console.log('--- 21. 不存在订单状态测试 ---');
+const notFoundResult = sdk.batchConfirmSharing({
+  orderIds: ['NOT_EXIST_1', 'NOT_EXIST_2', orderId2]
+});
+if (notFoundResult.success && notFoundResult.data) {
+  const notFoundItems = notFoundResult.data.items.filter((i: any) => i.category === BatchConfirmCategory.NOT_FOUND);
+  console.log(`  不存在订单数量: ${notFoundItems.length}`);
+  notFoundItems.forEach((item: any) => {
+    console.log(`    ${item.orderId}: finalStatus = ${item.finalStatus}, message = ${item.errorMessage}`);
+    if (item.finalStatus === 'NOT_FOUND') {
+      console.log(`    ✅ 不存在订单正确显示 NOT_FOUND 状态`);
+    }
+  });
+}
+console.log();
+
+console.log('--- 22. 按角色分组对账测试 ---');
+const roleRecon = sdk.getDetailedReconciliation(startDate, endDate, ReconciliationGroupBy.ROLE);
+if (roleRecon.success && roleRecon.data) {
+  console.log(`  按角色分组数: ${roleRecon.data.groups.length}`);
+  roleRecon.data.groups.forEach((group) => {
+    console.log(`    ${group.groupName}:`);
+    console.log(`      订单数: ${group.orderCount}, 税前: ¥${group.totalPreTax.toFixed(2)}, 税额: ¥${group.totalTax.toFixed(2)}, 税后: ¥${group.totalAfterTax.toFixed(2)}`);
+    if (group.totalDeduction > 0) {
+      console.log(`      扣减合计: ¥${group.totalDeduction.toFixed(2)}`);
+    }
+  });
+  console.log(`  金额校验: ${roleRecon.data.verification.amountMatches ? '✅ 通过' : '❌ 失败'}`);
+  console.log(`  税额校验: ${roleRecon.data.verification.taxMatches ? '✅ 通过' : '❌ 失败'}`);
+  roleRecon.data.verification.details.forEach((d) => console.log(`    - ${d}`));
+}
+console.log();
+
+console.log('--- 23. CSV 导出测试 ---');
+console.log('  23.1 订单维度 CSV 导出:');
+const orderCsvResult = sdk.exportToCsv(startDate, endDate, {
+  type: CsvExportType.ORDER_LEVEL,
+  includeHeader: true,
+  emptyMessage: '暂无订单数据'
+});
+if (orderCsvResult.success && orderCsvResult.data) {
+  console.log(`    导出行数: ${orderCsvResult.data.rowCount}`);
+  console.log(`    前 300 字符:\n${orderCsvResult.data.content.substring(0, 300).replace(/\n/g, '\n    ')}`);
+  console.log('    ...');
+}
+
+console.log('  23.2 参与方维度 CSV 导出:');
+const participantCsvResult = sdk.exportToCsv(startDate, endDate, {
+  type: CsvExportType.PARTICIPANT_LEVEL,
+  includeHeader: true,
+  emptyMessage: '暂无分账数据'
+});
+if (participantCsvResult.success && participantCsvResult.data) {
+  console.log(`    导出行数: ${participantCsvResult.data.rowCount}`);
+  console.log(`    前 300 字符:\n${participantCsvResult.data.content.substring(0, 300).replace(/\n/g, '\n    ')}`);
+  console.log('    ...');
+}
+
+console.log('  23.3 空数据 CSV 导出:');
+const futureDate = new Date(2100, 0, 1);
+const emptyCsvResult = sdk.exportToCsv(futureDate, futureDate, {
+  type: CsvExportType.ORDER_LEVEL,
+  emptyMessage: '指定时间段内无订单数据，请检查查询条件'
+});
+if (emptyCsvResult.success && emptyCsvResult.data) {
+  console.log(`    空数据返回: ${emptyCsvResult.data.content}`);
+  console.log(`    ✅ 空数据正确返回业务展示说明`);
+}
+console.log();
+
+console.log('--- 24. 财务摘要实付合计验证 ---');
+const reconWithDeduction = sdk.getReconciliationSummary(startDate, endDate);
+if (reconWithDeduction.success && reconWithDeduction.data) {
+  const financialSummary = sdk.generateFinancialSummary(reconWithDeduction.data, '实付合计验证');
+  if (financialSummary.success && financialSummary.data) {
+    console.log(`  标题: ${financialSummary.data.title}`);
+    console.log(`  周期: ${financialSummary.data.period}`);
+    console.log('  明细:');
+    let hasDeduction = false;
+    financialSummary.data.lines.forEach((line) => {
+      if (line.label && line.label.includes('固定扣减')) {
+        hasDeduction = true;
+      }
+      if (line.label) {
+        const indent = '  '.repeat(line.indent || 0);
+        console.log(`    ${indent}${line.label}: ¥${line.amount.toFixed(2)}`);
+      }
+    });
+    console.log(`  实付合计: ¥${financialSummary.data.totalLine.amount.toFixed(2)}`);
+
+    const participantAfterTaxTotal = reconWithDeduction.data.participantBreakdown.reduce(
+      (s, p) => s + p.totalAfterTax, 0
+    );
+    const diff = financialSummary.data.totalLine.amount - participantAfterTaxTotal;
+    console.log(`  参与方税后应付合计: ¥${participantAfterTaxTotal.toFixed(2)}`);
+    console.log(`  差异: ¥${diff.toFixed(2)}`);
+    if (Math.abs(diff) < 0.01) {
+      console.log(`  ✅ 实付合计与参与方税后应付合计一致`);
+    }
+    if (hasDeduction) {
+      console.log(`  ✅ 财务摘要已包含固定扣减项`);
+    }
+  }
+}
+console.log();
+
 console.log('========== 示例执行完成 ==========');
 console.log('\n已验证的功能点:');
 console.log('✅ 严格数字校验 (NaN, Infinity, 精度, 空值)');
 console.log('✅ 深拷贝数据保护 (参与方、订单、配置数组)');
 console.log('✅ 批量确认入账 (成功/重复/已取消/失败/不存在分类)');
-console.log('✅ 多维度对账 (参与方/结算周期/状态分组)');
+console.log('✅ 多维度对账 (参与方/角色/结算周期/状态分组)');
 console.log('✅ 财务摘要文本生成');
 console.log('✅ 金额合计与税额合计一致性校验');
+console.log('✅ 审计日志记录 (操作人/时间/前后状态/备注)');
+console.log('✅ 幂等批次号 (重复提交返回缓存结果)');
+console.log('✅ 不存在订单状态 (NOT_FOUND 独立状态)');
+console.log('✅ CSV 导出 (订单维度/参与方维度)');
+console.log('✅ 空数据友好提示 (业务系统可直接展示)');
+console.log('✅ 财务实付合计验证 (含固定扣减)');
+
