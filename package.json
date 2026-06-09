@@ -1,0 +1,25 @@
+{
+  "name": "data-revenue-sharing-sdk",
+  "version": "1.0.0",
+  "description": "数据要素收益分账 SDK - 供交易平台在完成数据产品订单后调用",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "ts-node examples/usage.ts",
+    "lint": "tsc --noEmit"
+  },
+  "keywords": [
+    "revenue-sharing",
+    "data-elements",
+    "sdk",
+    "settlement"
+  ],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "typescript": "^5.3.0",
+    "ts-node": "^10.9.0",
+    "@types/node": "^20.0.0"
+  }
+}

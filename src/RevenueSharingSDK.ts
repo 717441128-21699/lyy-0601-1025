@@ -1,0 +1,295 @@
+import {
+  Participant,
+  ParticipantConfig,
+  SharingOrder,
+  SharingPreviewResult,
+  SharingStatus,
+  SharingResponse,
+  SharingError,
+  RegisterOrderRequest,
+  ConfirmRequest,
+  CancelRequest,
+  BatchSummary,
+  ReconciliationSummary,
+  ErrorCode
+} from './types';
+import { SharingCalculator } from './engine/SharingCalculator';
+import { ParticipantManager } from './managers/ParticipantManager';
+import { OrderManager } from './managers/OrderManager';
+import { ReconciliationManager } from './managers/ReconciliationManager';
+
+export interface SDKOptions {
+  defaultTaxRate?: number;
+  enableValidation?: boolean;
+}
+
+export class RevenueSharingSDK {
+  private calculator: SharingCalculator;
+  private participantManager: ParticipantManager;
+  private orderManager: OrderManager;
+  private reconciliationManager: ReconciliationManager;
+  private options: SDKOptions;
+
+  constructor(options: SDKOptions = {}) {
+    this.options = {
+      defaultTaxRate: 6,
+      enableValidation: true,
+      ...options
+    };
+
+    this.calculator = new SharingCalculator();
+    this.participantManager = new ParticipantManager();
+    this.orderManager = new OrderManager(this.calculator, this.participantManager);
+    this.reconciliationManager = new ReconciliationManager(
+      this.orderManager,
+      this.participantManager
+    );
+  }
+
+  private success<T>(data: T): SharingResponse<T> {
+    return {
+      success: true,
+      data,
+      timestamp: new Date()
+    };
+  }
+
+  private failure<T>(error: SharingError): SharingResponse<T> {
+    return {
+      success: false,
+      error,
+      timestamp: new Date()
+    };
+  }
+
+  addParticipant(participant: Participant): SharingResponse<Participant> {
+    const result = this.participantManager.addParticipant(participant);
+    if (result.success) {
+      const added = this.participantManager.getParticipant(participant.id);
+      return this.success(added!);
+    }
+    return this.failure(result.error!);
+  }
+
+  batchAddParticipants(participants: Participant[]): SharingResponse<Participant[]> {
+    const result = this.participantManager.batchAddParticipants(participants);
+    if (result.success) {
+      return this.success(this.participantManager.getAllParticipants());
+    }
+    return this.failure({
+      code: ErrorCode.INVALID_PARAMETER,
+      message: '批量添加参与方失败',
+      details: { errors: result.errors }
+    });
+  }
+
+  updateParticipant(
+    id: string,
+    updates: Partial<Participant>
+  ): SharingResponse<Participant> {
+    const result = this.participantManager.updateParticipant(id, updates);
+    if (result.success) {
+      const updated = this.participantManager.getParticipant(id);
+      return this.success(updated!);
+    }
+    return this.failure(result.error!);
+  }
+
+  removeParticipant(id: string): SharingResponse<void> {
+    const result = this.participantManager.removeParticipant(id);
+    if (result.error) {
+      return this.failure(result.error);
+    }
+    return this.success(undefined as void);
+  }
+
+  getParticipant(id: string): SharingResponse<Participant> {
+    const participant = this.participantManager.getParticipant(id);
+    if (!participant) {
+      return this.failure({
+        code: ErrorCode.PARTICIPANT_NOT_FOUND,
+        message: `参与方 ${id} 不存在`,
+        details: { participantId: id }
+      });
+    }
+    return this.success(participant);
+  }
+
+  getAllParticipants(): SharingResponse<Participant[]> {
+    return this.success(this.participantManager.getAllParticipants());
+  }
+
+  registerOrder(request: RegisterOrderRequest): SharingResponse<SharingOrder> {
+    const result = this.orderManager.registerOrder(request);
+    if (result.success && result.order) {
+      return this.success(result.order);
+    }
+    return this.failure(result.error!);
+  }
+
+  previewSharing(orderId: string): SharingResponse<SharingPreviewResult> {
+    const result = this.orderManager.previewSharing(orderId);
+    if (result.success && result.result) {
+      return this.success(result.result);
+    }
+    return this.failure(result.error!);
+  }
+
+  confirmSharing(request: ConfirmRequest): SharingResponse<SharingOrder> {
+    const result = this.orderManager.confirmSharing(request);
+    if (result.success && result.order) {
+      return this.success(result.order);
+    }
+    return this.failure(result.error!);
+  }
+
+  cancelSharing(request: CancelRequest): SharingResponse<SharingOrder> {
+    const result = this.orderManager.cancelSharing(request);
+    if (result.success && result.order) {
+      return this.success(result.order);
+    }
+    return this.failure(result.error!);
+  }
+
+  recalculateSharing(orderId: string): SharingResponse<SharingPreviewResult> {
+    const result = this.orderManager.recalculateSharing(orderId);
+    if (result.success && result.result) {
+      return this.success(result.result);
+    }
+    return this.failure(result.error!);
+  }
+
+  markAsSettled(orderId: string): SharingResponse<SharingOrder> {
+    const result = this.orderManager.markAsSettled(orderId);
+    if (result.success && result.order) {
+      return this.success(result.order);
+    }
+    return this.failure(result.error!);
+  }
+
+  getOrder(orderId: string): SharingResponse<SharingOrder> {
+    const order = this.orderManager.getOrder(orderId);
+    if (!order) {
+      return this.failure({
+        code: ErrorCode.ORDER_NOT_FOUND,
+        message: `订单 ${orderId} 不存在`,
+        details: { orderId }
+      });
+    }
+    return this.success(order);
+  }
+
+  getOrderStatus(orderId: string): SharingResponse<SharingStatus> {
+    const result = this.orderManager.getOrderStatus(orderId);
+    if (result.success && result.status !== undefined) {
+      return this.success(result.status);
+    }
+    return this.failure(result.error!);
+  }
+
+  getOrdersByStatus(status: SharingStatus): SharingResponse<SharingOrder[]> {
+    return this.success(this.orderManager.getOrdersByStatus(status));
+  }
+
+  getOrdersByBatch(batchId: string): SharingResponse<SharingOrder[]> {
+    const orders = this.orderManager.getOrdersByBatch(batchId);
+    if (orders.length === 0) {
+      return this.failure({
+        code: ErrorCode.BATCH_NOT_FOUND,
+        message: `批次 ${batchId} 不存在或无订单`,
+        details: { batchId }
+      });
+    }
+    return this.success(orders);
+  }
+
+  getAllOrders(): SharingResponse<SharingOrder[]> {
+    return this.success(this.orderManager.getAllOrders());
+  }
+
+  updateOrderParticipantConfigs(
+    orderId: string,
+    participantConfigs: ParticipantConfig[]
+  ): SharingResponse<SharingOrder> {
+    const result = this.orderManager.updateOrderParticipantConfigs(orderId, participantConfigs);
+    if (result.success && result.order) {
+      return this.success(result.order);
+    }
+    return this.failure(result.error!);
+  }
+
+  getBatchSummary(batchId: string): SharingResponse<BatchSummary> {
+    const result = this.reconciliationManager.getBatchSummary(batchId);
+    if (result.success && result.summary) {
+      return this.success(result.summary);
+    }
+    return this.failure(result.error!);
+  }
+
+  getAllBatchSummaries(): SharingResponse<BatchSummary[]> {
+    return this.success(this.reconciliationManager.getAllBatchSummaries());
+  }
+
+  getReconciliationSummary(
+    startDate: Date,
+    endDate: Date,
+    batchId?: string
+  ): SharingResponse<ReconciliationSummary> {
+    const result = this.reconciliationManager.getReconciliationSummary(
+      startDate,
+      endDate,
+      batchId
+    );
+    if (result.success && result.summary) {
+      return this.success(result.summary);
+    }
+    return this.failure(result.error!);
+  }
+
+  calculateSharing(
+    totalAmount: number,
+    channelFee: number,
+    serviceFee: number,
+    participantConfigs: ParticipantConfig[],
+    settlementCycle: string
+  ): SharingResponse<SharingPreviewResult> {
+    const { result, error } = this.calculator.calculate(
+      'temp_' + Date.now(),
+      totalAmount,
+      channelFee,
+      serviceFee,
+      participantConfigs,
+      this.participantManager.getParticipantsMap(),
+      settlementCycle
+    );
+
+    if (error) {
+      return this.failure(error);
+    }
+
+    return this.success(result!);
+  }
+
+  validateAmounts(
+    totalAmount: number,
+    channelFee: number,
+    serviceFee: number
+  ): SharingResponse<boolean> {
+    const error = this.calculator.validateAmounts(totalAmount, channelFee, serviceFee);
+    if (error) {
+      return this.failure(error);
+    }
+    return this.success(true);
+  }
+
+  validateParticipantConfigs(configs: ParticipantConfig[]): SharingResponse<boolean> {
+    const error = this.calculator.validateParticipantConfigs(
+      configs,
+      this.participantManager.getParticipantsMap()
+    );
+    if (error) {
+      return this.failure(error);
+    }
+    return this.success(true);
+  }
+}

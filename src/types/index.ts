@@ -1,0 +1,180 @@
+export enum ParticipantRole {
+  DATA_PROVIDER = 'DATA_PROVIDER',
+  PLATFORM = 'PLATFORM',
+  CHANNEL = 'CHANNEL',
+  DATA_PROCESSOR = 'DATA_PROCESSOR',
+  OTHER = 'OTHER'
+}
+
+export enum SharingStatus {
+  PENDING = 'PENDING',
+  PREVIEWED = 'PREVIEWED',
+  CONFIRMED = 'CONFIRMED',
+  SETTLED = 'SETTLED',
+  CANCELLED = 'CANCELLED',
+  RECALCULATED = 'RECALCULATED'
+}
+
+export enum ErrorCode {
+  INVALID_AMOUNT = 'INVALID_AMOUNT',
+  INVALID_RATIO = 'INVALID_RATIO',
+  RATIO_NOT_100 = 'RATIO_NOT_100',
+  NEGATIVE_AMOUNT = 'NEGATIVE_AMOUNT',
+  ORDER_NOT_FOUND = 'ORDER_NOT_FOUND',
+  DUPLICATE_CONFIRM = 'DUPLICATE_CONFIRM',
+  INVALID_STATUS = 'INVALID_STATUS',
+  PARTICIPANT_NOT_FOUND = 'PARTICIPANT_NOT_FOUND',
+  BATCH_NOT_FOUND = 'BATCH_NOT_FOUND',
+  CALCULATION_ERROR = 'CALCULATION_ERROR',
+  INVALID_PARAMETER = 'INVALID_PARAMETER'
+}
+
+export interface Participant {
+  id: string;
+  name: string;
+  role: ParticipantRole;
+  taxRate: number;
+  bankAccount?: string;
+  contactInfo?: string;
+}
+
+export interface ParticipantConfig {
+  participantId: string;
+  ratio: number;
+  fixedAmount?: number;
+  priority?: number;
+}
+
+export interface DeductionItem {
+  type: string;
+  name: string;
+  amount: number;
+  description: string;
+}
+
+export interface ParticipantSharingResult {
+  participantId: string;
+  participantName: string;
+  role: ParticipantRole;
+  baseAmount: number;
+  deductions: DeductionItem[];
+  totalDeduction: number;
+  preTaxAmount: number;
+  taxAmount: number;
+  taxRate: number;
+  afterTaxAmount: number;
+  finalAmount: number;
+  ratio: number;
+  remarks?: string;
+}
+
+export interface SharingPreviewResult {
+  orderId: string;
+  totalAmount: number;
+  channelFee: number;
+  serviceFee: number;
+  distributableAmount: number;
+  participantResults: ParticipantSharingResult[];
+  totalTax: number;
+  totalDeduction: number;
+  settlementCycle: string;
+  warnings: string[];
+}
+
+export interface SharingOrder {
+  orderId: string;
+  batchId?: string;
+  productId: string;
+  productName: string;
+  totalAmount: number;
+  channelFee: number;
+  serviceFee: number;
+  distributableAmount: number;
+  participantConfigs: ParticipantConfig[];
+  settlementCycle: string;
+  status: SharingStatus;
+  createdAt: Date;
+  previewResult?: SharingPreviewResult;
+  confirmedAt?: Date;
+  settledAt?: Date;
+  cancelledAt?: Date;
+  remarks?: string;
+}
+
+export interface RegisterOrderRequest {
+  orderId: string;
+  batchId?: string;
+  productId: string;
+  productName: string;
+  totalAmount: number;
+  channelFee: number;
+  serviceFee: number;
+  participantConfigs: ParticipantConfig[];
+  settlementCycle: string;
+  remarks?: string;
+}
+
+export interface ConfirmRequest {
+  orderId: string;
+  operator?: string;
+  confirmRemark?: string;
+}
+
+export interface CancelRequest {
+  orderId: string;
+  operator?: string;
+  cancelReason: string;
+}
+
+export interface SharingError {
+  code: ErrorCode;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
+export interface SharingResponse<T> {
+  success: boolean;
+  data?: T;
+  error?: SharingError;
+  timestamp: Date;
+}
+
+export interface BatchSummary {
+  batchId: string;
+  orderCount: number;
+  totalAmount: number;
+  totalChannelFee: number;
+  totalServiceFee: number;
+  totalDistributableAmount: number;
+  totalTax: number;
+  participantSummaries: {
+    participantId: string;
+    participantName: string;
+    totalAmount: number;
+    orderCount: number;
+  }[];
+  status: string;
+  createdAt: Date;
+}
+
+export interface ReconciliationSummary {
+  batchId?: string;
+  startDate: Date;
+  endDate: Date;
+  totalOrders: number;
+  totalAmount: number;
+  totalChannelFee: number;
+  totalServiceFee: number;
+  totalDistributable: number;
+  totalTax: number;
+  participantBreakdown: {
+    participantId: string;
+    participantName: string;
+    totalPreTax: number;
+    totalTax: number;
+    totalAfterTax: number;
+    orderCount: number;
+  }[];
+  statusSummary: Record<SharingStatus, number>;
+  generatedAt: Date;
+}

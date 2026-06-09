@@ -1,0 +1,295 @@
+import { RevenueSharingSDK, ParticipantRole, SharingStatus, ErrorCode } from '../src';
+
+const sdk = new RevenueSharingSDK();
+
+console.log('========== 数据要素收益分账 SDK 使用示例 ==========\n');
+
+console.log('--- 1. 配置参与方 ---');
+const participants = [
+  {
+    id: 'P001',
+    name: '数据提供方A',
+    role: ParticipantRole.DATA_PROVIDER,
+    taxRate: 6,
+    bankAccount: '6222****1234'
+  },
+  {
+    id: 'P002',
+    name: '平台运营方',
+    role: ParticipantRole.PLATFORM,
+    taxRate: 6,
+    bankAccount: '6222****5678'
+  },
+  {
+    id: 'P003',
+    name: '渠道合作方',
+    role: ParticipantRole.CHANNEL,
+    taxRate: 3,
+    bankAccount: '6222****9012'
+  },
+  {
+    id: 'P004',
+    name: '数据处理方',
+    role: ParticipantRole.DATA_PROCESSOR,
+    taxRate: 6,
+    bankAccount: '6222****3456'
+  }
+];
+
+const addResult = sdk.batchAddParticipants(participants);
+if (addResult.success) {
+  console.log(`成功添加 ${participants.length} 个参与方\n`);
+} else {
+  console.log('添加参与方失败:', addResult.error?.message, '\n');
+}
+
+console.log('参与方列表:');
+sdk.getAllParticipants().data?.forEach((p) => {
+  console.log(`  ${p.id} - ${p.name} (${p.role}, 税率: ${p.taxRate}%)`);
+});
+console.log();
+
+console.log('--- 2. 注册订单 ---');
+const orderId = 'ORD202401001';
+const registerResult = sdk.registerOrder({
+  orderId,
+  batchId: 'BATCH202401',
+  productId: 'DATA001',
+  productName: '用户画像数据集',
+  totalAmount: 10000,
+  channelFee: 500,
+  serviceFee: 300,
+  participantConfigs: [
+    { participantId: 'P001', ratio: 50, priority: 1 },
+    { participantId: 'P002', ratio: 25, priority: 2 },
+    { participantId: 'P003', ratio: 15, priority: 3 },
+    { participantId: 'P004', ratio: 10, priority: 4, fixedAmount: 100 }
+  ],
+  settlementCycle: 'T+7',
+  remarks: '首批数据产品交易'
+});
+
+if (registerResult.success) {
+  console.log(`订单 ${orderId} 注册成功，状态: ${registerResult.data?.status}\n`);
+} else {
+  console.log('订单注册失败:', registerResult.error?.message, '\n');
+}
+
+console.log('--- 3. 分账预览 ---');
+const previewResult = sdk.previewSharing(orderId);
+if (previewResult.success && previewResult.data) {
+  const result = previewResult.data;
+  console.log(`订单号: ${result.orderId}`);
+  console.log(`产品金额: ¥${result.totalAmount.toFixed(2)}`);
+  console.log(`渠道费: ¥${result.channelFee.toFixed(2)}`);
+  console.log(`服务费: ¥${result.serviceFee.toFixed(2)}`);
+  console.log(`可分配金额: ¥${result.distributableAmount.toFixed(2)}`);
+  console.log(`总税额: ¥${result.totalTax.toFixed(2)}`);
+  console.log(`结算周期: ${result.settlementCycle}`);
+  console.log();
+
+  console.log('参与方分账明细:');
+  result.participantResults.forEach((pr) => {
+    console.log(`\n  ${pr.participantName} (${pr.role}):`);
+    console.log(`    分配比例: ${pr.ratio}%`);
+    console.log(`    基础金额: ¥${pr.baseAmount.toFixed(2)}`);
+    if (pr.deductions.length > 0) {
+      console.log(`    扣减项:`);
+      pr.deductions.forEach((d) => {
+        console.log(`      - ${d.name}: ¥${d.amount.toFixed(2)} (${d.description})`);
+      });
+    }
+    console.log(`    扣减合计: ¥${pr.totalDeduction.toFixed(2)}`);
+    console.log(`    税前金额: ¥${pr.preTaxAmount.toFixed(2)}`);
+    console.log(`    税额 (${pr.taxRate}%): ¥${pr.taxAmount.toFixed(2)}`);
+    console.log(`    税后金额: ¥${pr.afterTaxAmount.toFixed(2)}`);
+    console.log(`    最终应收: ¥${pr.finalAmount.toFixed(2)}`);
+  });
+
+  if (result.warnings.length > 0) {
+    console.log('\n  警告信息:');
+    result.warnings.forEach((w) => console.log(`    ⚠️  ${w}`));
+  }
+  console.log();
+} else {
+  console.log('分账预览失败:', previewResult.error?.message, '\n');
+}
+
+console.log('--- 4. 确认分账 ---');
+const confirmResult = sdk.confirmSharing({
+  orderId,
+  operator: 'admin',
+  confirmRemark: '财务审核通过'
+});
+if (confirmResult.success) {
+  console.log(`订单 ${orderId} 确认成功，状态: ${confirmResult.data?.status}`);
+  console.log(`确认时间: ${confirmResult.data?.confirmedAt?.toISOString()}\n`);
+} else {
+  console.log('确认失败:', confirmResult.error?.message, '\n');
+}
+
+console.log('--- 5. 重复确认测试 ---');
+const duplicateConfirm = sdk.confirmSharing({ orderId });
+if (!duplicateConfirm.success) {
+  console.log(`重复确认正确拦截: ${duplicateConfirm.error?.message}`);
+  console.log(`错误码: ${duplicateConfirm.error?.code}\n`);
+}
+
+console.log('--- 6. 查询订单状态 ---');
+const statusResult = sdk.getOrderStatus(orderId);
+if (statusResult.success) {
+  console.log(`订单 ${orderId} 当前状态: ${statusResult.data}\n`);
+}
+
+console.log('--- 7. 注册第二个订单 ---');
+const orderId2 = 'ORD202401002';
+sdk.registerOrder({
+  orderId: orderId2,
+  batchId: 'BATCH202401',
+  productId: 'DATA002',
+  productName: '消费行为数据集',
+  totalAmount: 8000,
+  channelFee: 400,
+  serviceFee: 240,
+  participantConfigs: [
+    { participantId: 'P001', ratio: 60 },
+    { participantId: 'P002', ratio: 20 },
+    { participantId: 'P003', ratio: 20 }
+  ],
+  settlementCycle: 'T+7'
+});
+sdk.confirmSharing({ orderId: orderId2 });
+console.log(`订单 ${orderId2} 已注册并确认\n`);
+
+console.log('--- 8. 比例不足测试 ---');
+const badOrderResult = sdk.registerOrder({
+  orderId: 'BAD001',
+  productId: 'TEST',
+  productName: '测试订单',
+  totalAmount: 1000,
+  channelFee: 0,
+  serviceFee: 0,
+  participantConfigs: [
+    { participantId: 'P001', ratio: 50 },
+    { participantId: 'P002', ratio: 40 }
+  ],
+  settlementCycle: 'T+7'
+});
+if (!badOrderResult.success && badOrderResult.error?.code === ErrorCode.RATIO_NOT_100) {
+  console.log(`比例校验正确拦截: ${badOrderResult.error.message}\n`);
+}
+
+console.log('--- 9. 金额为负测试 ---');
+const negativeResult = sdk.validateAmounts(1000, -100, 0);
+if (!negativeResult.success && negativeResult.error?.code === ErrorCode.NEGATIVE_AMOUNT) {
+  console.log(`负金额校验正确拦截: ${negativeResult.error.message}\n`);
+}
+
+console.log('--- 10. 批次汇总 ---');
+const batchResult = sdk.getBatchSummary('BATCH202401');
+if (batchResult.success && batchResult.data) {
+  const summary = batchResult.data;
+  console.log(`批次号: ${summary.batchId}`);
+  console.log(`订单数量: ${summary.orderCount}`);
+  console.log(`总金额: ¥${summary.totalAmount.toFixed(2)}`);
+  console.log(`总渠道费: ¥${summary.totalChannelFee.toFixed(2)}`);
+  console.log(`总服务费: ¥${summary.totalServiceFee.toFixed(2)}`);
+  console.log(`总可分配: ¥${summary.totalDistributableAmount.toFixed(2)}`);
+  console.log(`总税额: ¥${summary.totalTax.toFixed(2)}`);
+  console.log(`批次状态: ${summary.status}`);
+  console.log();
+  console.log('参与方汇总:');
+  summary.participantSummaries.forEach((ps) => {
+    console.log(`  ${ps.participantName}: ¥${ps.totalAmount.toFixed(2)} (${ps.orderCount}笔)`);
+  });
+  console.log();
+}
+
+console.log('--- 11. 对账摘要 ---');
+const now = new Date();
+const lastMonth = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+const reconResult = sdk.getReconciliationSummary(lastMonth, now);
+if (reconResult.success && reconResult.data) {
+  const recon = reconResult.data;
+  console.log(`统计周期: ${recon.startDate.toLocaleDateString()} - ${recon.endDate.toLocaleDateString()}`);
+  console.log(`总订单数: ${recon.totalOrders}`);
+  console.log(`总金额: ¥${recon.totalAmount.toFixed(2)}`);
+  console.log(`总可分配: ¥${recon.totalDistributable.toFixed(2)}`);
+  console.log(`总税额: ¥${recon.totalTax.toFixed(2)}`);
+  console.log();
+  console.log('参与方明细:');
+  recon.participantBreakdown.forEach((pb) => {
+    console.log(`  ${pb.participantName}:`);
+    console.log(`    税前合计: ¥${pb.totalPreTax.toFixed(2)}`);
+    console.log(`    税额合计: ¥${pb.totalTax.toFixed(2)}`);
+    console.log(`    税后合计: ¥${pb.totalAfterTax.toFixed(2)}`);
+    console.log(`    订单数: ${pb.orderCount}`);
+  });
+  console.log();
+  console.log('状态统计:');
+  Object.entries(recon.statusSummary).forEach(([status, count]) => {
+    if (count > 0) {
+      console.log(`  ${status}: ${count}笔`);
+    }
+  });
+  console.log();
+}
+
+console.log('--- 12. 撤销测试 ---');
+const cancelOrderId = 'CANCEL_TEST';
+sdk.registerOrder({
+  orderId: cancelOrderId,
+  productId: 'TEST',
+  productName: '撤销测试订单',
+  totalAmount: 5000,
+  channelFee: 0,
+  serviceFee: 0,
+  participantConfigs: [
+    { participantId: 'P001', ratio: 60 },
+    { participantId: 'P002', ratio: 40 }
+  ],
+  settlementCycle: 'T+7'
+});
+sdk.previewSharing(cancelOrderId);
+
+const cancelResult = sdk.cancelSharing({
+  orderId: cancelOrderId,
+  cancelReason: '客户取消订单'
+});
+if (cancelResult.success) {
+  console.log(`订单 ${cancelOrderId} 取消成功，状态: ${cancelResult.data?.status}`);
+  console.log(`取消备注: ${cancelResult.data?.remarks}\n`);
+}
+
+console.log('--- 13. 重算测试 ---');
+const recalcOrderId = 'RECALC_TEST';
+sdk.registerOrder({
+  orderId: recalcOrderId,
+  productId: 'TEST',
+  productName: '重算测试订单',
+  totalAmount: 3000,
+  channelFee: 0,
+  serviceFee: 0,
+  participantConfigs: [
+    { participantId: 'P001', ratio: 70 },
+    { participantId: 'P002', ratio: 30 }
+  ],
+  settlementCycle: 'T+7'
+});
+sdk.previewSharing(recalcOrderId);
+
+sdk.updateOrderParticipantConfigs(recalcOrderId, [
+  { participantId: 'P001', ratio: 60 },
+  { participantId: 'P002', ratio: 25 },
+  { participantId: 'P003', ratio: 15 }
+]);
+
+const recalcResult = sdk.recalculateSharing(recalcOrderId);
+if (recalcResult.success) {
+  console.log(`订单 ${recalcOrderId} 重算成功，状态: ${recalcResult.data?.orderId ? '完成' : '失败'}`);
+  recalcResult.data?.participantResults.forEach((pr) => {
+    console.log(`  ${pr.participantName}: ¥${pr.finalAmount.toFixed(2)} (${pr.ratio}%)`);
+  });
+}
+
+console.log('\n========== 示例执行完成 ==========');
