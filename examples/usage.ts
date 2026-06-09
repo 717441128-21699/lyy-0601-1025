@@ -1,4 +1,4 @@
-import { RevenueSharingSDK, ParticipantRole, SharingStatus, ErrorCode, ReconciliationGroupBy, BatchConfirmCategory, CsvExportType } from '../src';
+import { RevenueSharingSDK, ParticipantRole, SharingStatus, ErrorCode, ReconciliationGroupBy, BatchConfirmCategory, CsvExportType, SettlementStatus, SettlementEntryType } from '../src';
 
 const sdk = new RevenueSharingSDK();
 
@@ -731,6 +731,323 @@ if (reconWithDeduction.success && reconWithDeduction.data) {
 }
 console.log();
 
+console.log('--- 25. 结算单生成测试 ---');
+{
+  const generateResult = sdk.generateSettlement({
+    settlementId: 'SET_BATCH_001',
+    batchId: 'BATCH202401',
+    title: '2024年1月批次结算单',
+    idempotentKey: 'IDEMPOTENT_SET_001',
+    operator: 'finance_001',
+    remarks: '月度正常结算'
+  });
+
+  if (generateResult.success && generateResult.data) {
+    const { settlement, isIdempotent } = generateResult.data;
+    console.log(`  25.1 首次生成结算单:`);
+    console.log(`    结算单ID: ${settlement.settlementId}`);
+    console.log(`    标题: ${settlement.title}`);
+    console.log(`    状态: ${settlement.status}`);
+    console.log(`    订单数: ${settlement.totalOrders}`);
+    console.log(`    产品金额: ¥${settlement.totalAmount.toFixed(2)}`);
+    console.log(`    可分配金额: ¥${settlement.totalDistributable.toFixed(2)}`);
+    console.log(`    固定扣减: ¥${settlement.totalDeduction.toFixed(2)}`);
+    console.log(`    税额: ¥${settlement.totalTax.toFixed(2)}`);
+    console.log(`    实付金额: ¥${settlement.totalActualPayment.toFixed(2)}`);
+    console.log(`    参与方数量: ${settlement.participantItems.length}`);
+    for (const p of settlement.participantItems) {
+      console.log(`      [${p.role}] ${p.participantName}: ¥${p.finalAmount.toFixed(2)} (${p.orderCount}笔)`);
+    }
+    console.log(`    幂等标记: ${isIdempotent}`);
+
+    const generateResult2 = sdk.generateSettlement({
+      batchId: 'BATCH202401',
+      idempotentKey: 'IDEMPOTENT_SET_001',
+      operator: 'finance_001'
+    });
+
+    if (generateResult2.success && generateResult2.data) {
+      console.log(`  25.2 重复生成同一范围（幂等）:`);
+      console.log(`    幂等标记: ${generateResult2.data.isIdempotent}`);
+      console.log(`    结算单ID一致: ${generateResult2.data.settlement.settlementId === settlement.settlementId}`);
+      if (generateResult2.data.isIdempotent && generateResult2.data.settlement.settlementId === settlement.settlementId) {
+        console.log(`    ✅ 结算单幂等生效`);
+      }
+    }
+  }
+}
+console.log();
+
+console.log('--- 26. 结算单确认测试 ---');
+{
+  const confirmResult = sdk.confirmSettlement({
+    settlementId: 'SET_BATCH_001',
+    operator: 'finance_manager',
+    confirmRemark: '财务审核通过，同意结算'
+  });
+
+  if (confirmResult.success && confirmResult.data) {
+    console.log(`  结算单确认成功:`);
+    console.log(`    状态: ${confirmResult.data.status}`);
+    console.log(`    确认时间: ${confirmResult.data.confirmedAt?.toLocaleString()}`);
+    console.log(`    操作人: ${confirmResult.data.operator}`);
+    console.log(`    备注: ${confirmResult.data.remarks}`);
+    if (confirmResult.data.status === SettlementStatus.CONFIRMED) {
+      console.log(`    ✅ 结算单已确认`);
+    }
+  }
+
+  const confirmResult2 = sdk.confirmSettlement({
+    settlementId: 'SET_BATCH_001',
+    operator: 'finance_manager'
+  });
+
+  if (!confirmResult2.success) {
+    console.log(`  重复确认正确拦截: ${confirmResult2.error?.message}`);
+    if (confirmResult2.error?.code === ErrorCode.SETTLEMENT_ALREADY_CONFIRMED) {
+      console.log(`    ✅ 重复确认拦截生效`);
+    }
+  }
+}
+console.log();
+
+console.log('--- 27. 入账流水查询测试 ---');
+{
+  const orderForSettlement = sdk.getOrder('ORD202401001');
+  if (orderForSettlement.success && orderForSettlement.data) {
+    console.log(`  订单 ORD202401001 当前状态: ${orderForSettlement.data.status}`);
+  }
+
+  console.log(`  27.1 按订单号查询流水:`);
+  const entriesByOrder = sdk.getSettlementEntriesByOrder('ORD202401001');
+  if (entriesByOrder.success && entriesByOrder.data) {
+    console.log(`    流水数量: ${entriesByOrder.data.length}`);
+    for (const entry of entriesByOrder.data) {
+      console.log(`      [${entry.entryType}] ${entry.operationTime.toLocaleTimeString()}`);
+      console.log(`        操作人: ${entry.operator || '未指定'}`);
+      console.log(`        状态: ${entry.previousStatus} → ${entry.newStatus}`);
+      console.log(`        金额: ¥${entry.amount.toFixed(2)}, 税额: ¥${entry.taxAmount.toFixed(2)}`);
+      if (entry.reversedBy) {
+        console.log(`        已冲销: 操作人 ${entry.reversedBy}, 时间 ${entry.reversedAt?.toLocaleString()}`);
+      }
+    }
+    if (entriesByOrder.data.length > 0) {
+      console.log(`    ✅ 按订单号查询流水成功`);
+    }
+  }
+
+  console.log(`  27.2 按参与方查询流水:`);
+  const entriesByParticipant = sdk.getSettlementEntriesByParticipant('P001');
+  if (entriesByParticipant.success && entriesByParticipant.data) {
+    console.log(`    流水数量: ${entriesByParticipant.data.length}`);
+    if (entriesByParticipant.data.length > 0) {
+      console.log(`    ✅ 按参与方查询流水成功`);
+    }
+  }
+
+  console.log(`  27.3 按批次号查询流水:`);
+  const entriesByBatch = sdk.getSettlementEntriesByBatch('BATCH202401');
+  if (entriesByBatch.success && entriesByBatch.data) {
+    console.log(`    流水数量: ${entriesByBatch.data.length}`);
+    if (entriesByBatch.data.length > 0) {
+      console.log(`    ✅ 按批次号查询流水成功`);
+    }
+  }
+
+  console.log(`  27.4 组合条件查询流水:`);
+  const entriesByQuery = sdk.querySettlementEntries({
+    batchId: 'BATCH202401',
+    entryType: SettlementEntryType.SETTLE
+  });
+  if (entriesByQuery.success && entriesByQuery.data) {
+    console.log(`    结算类型流水数量: ${entriesByQuery.data.length}`);
+    if (entriesByQuery.data.length > 0) {
+      console.log(`    ✅ 组合条件查询流水成功`);
+    }
+  }
+}
+console.log();
+
+console.log('--- 28. 结算单维度CSV导出测试 ---');
+{
+  const csvResult = sdk.exportToCsv(
+    new Date('2020-01-01'),
+    new Date(),
+    {
+      type: CsvExportType.SETTLEMENT_LEVEL,
+      includeHeader: true,
+      emptyMessage: '指定时间段内无结算单数据，请检查查询条件'
+    }
+  );
+
+  if (csvResult.success && csvResult.data) {
+    console.log(`  导出行数: ${csvResult.data.rowCount}`);
+    console.log(`  前 400 字符:`);
+    console.log(`    ${csvResult.data.content.substring(0, 400).replace(/\n/g, '\n    ')}`);
+    if (csvResult.data.rowCount > 0) {
+      console.log(`  ✅ 结算单维度CSV导出成功`);
+    }
+  }
+
+  const emptyResult = sdk.exportToCsv(
+    new Date('2030-01-01'),
+    new Date('2030-12-31'),
+    {
+      type: CsvExportType.SETTLEMENT_LEVEL
+    }
+  );
+
+  if (emptyResult.success && emptyResult.data) {
+    console.log(`  空数据返回: ${emptyResult.data.content}`);
+    if (emptyResult.data.content.includes('无结算单数据')) {
+      console.log(`  ✅ 空数据正确返回业务展示说明`);
+    }
+  }
+}
+console.log();
+
+console.log('--- 29. 结算单文本汇总导出测试 ---');
+{
+  const summaryResult = sdk.exportSettlementSummary(
+    new Date('2020-01-01'),
+    new Date()
+  );
+
+  if (summaryResult.success && summaryResult.data) {
+    console.log(`  结算单数量: ${summaryResult.data.settlementCount}`);
+    console.log(`  前 500 字符:`);
+    console.log(`    ${summaryResult.data.content.substring(0, 500).replace(/\n/g, '\n    ')}`);
+    if (summaryResult.data.content.includes('已结算') && summaryResult.data.content.includes('待结算') && summaryResult.data.content.includes('已撤销')) {
+      console.log(`  ✅ 结算单已按已结算/待结算/已撤销分开列出`);
+    }
+  }
+
+  const emptySummary = sdk.exportSettlementSummary(
+    new Date('2030-01-01'),
+    new Date('2030-12-31')
+  );
+
+  if (emptySummary.success && emptySummary.data) {
+    console.log(`  空数据返回: ${emptySummary.data.content}`);
+    if (emptySummary.data.content.includes('无结算单数据')) {
+      console.log(`  ✅ 空数据正确返回业务展示说明`);
+    }
+  }
+}
+console.log();
+
+console.log('--- 30. 重算操作人备注测试 ---');
+{
+  const recalcOrderId = 'RECALC_OP_TEST';
+  sdk.registerOrder({
+    orderId: recalcOrderId,
+    batchId: 'BATCH_TEST',
+    productId: 'DATA999',
+    productName: '重算测试数据集',
+    totalAmount: 5000,
+    channelFee: 200,
+    serviceFee: 100,
+    settlementCycle: 'T+7',
+    participantConfigs: [
+      { participantId: 'P001', ratio: 60 },
+      { participantId: 'P002', ratio: 25 },
+      { participantId: 'P003', ratio: 15 }
+    ]
+  });
+
+  sdk.previewSharing(recalcOrderId);
+  sdk.confirmSharing({ orderId: recalcOrderId });
+
+  sdk.cancelSharing({
+    orderId: recalcOrderId,
+    operator: 'biz_operator',
+    cancelReason: '客户要求修改分成比例'
+  });
+
+  sdk.updateOrderParticipantConfigs(
+    recalcOrderId,
+    [
+      { participantId: 'P001', ratio: 50 },
+      { participantId: 'P002', ratio: 30 },
+      { participantId: 'P003', ratio: 20 }
+    ],
+    'config_admin'
+  );
+
+  const recalcResult = sdk.recalculateSharing({
+    orderId: recalcOrderId,
+    operator: 'calc_specialist',
+    remark: '按照新分成协议重算，比例调整为50/30/20'
+  });
+
+  if (recalcResult.success) {
+    console.log(`  重算成功`);
+
+    const auditLogs = sdk.getAuditLogs(recalcOrderId);
+    if (auditLogs.success && auditLogs.data) {
+      console.log(`  审计日志 (${auditLogs.data.length} 条):`);
+      for (const log of auditLogs.data) {
+        console.log(`    [${log.operationType}] ${log.operationTime.toLocaleTimeString()}`);
+        console.log(`      操作人: ${log.operator || '未指定'}, 状态: ${log.previousStatus} → ${log.newStatus}`);
+        if (log.remarks) {
+          console.log(`      备注: ${log.remarks}`);
+        }
+      }
+
+      const recalcLog = auditLogs.data.find(l => l.operationType === 'RECALCULATE');
+      if (recalcLog && recalcLog.operator === 'calc_specialist' && recalcLog.remarks?.includes('新分成协议')) {
+        console.log(`  ✅ 重算操作人和备注已正确记录到审计日志`);
+      }
+    }
+  }
+}
+console.log();
+
+console.log('--- 31. 批次财务摘要范围测试 ---');
+{
+  const otherBatchId = 'BATCH_OTHER';
+  sdk.registerOrder({
+    orderId: 'OTHER_ORD_001',
+    batchId: otherBatchId,
+    productId: 'DATA_OTHER',
+    productName: '其他批次数据集',
+    totalAmount: 8000,
+    channelFee: 400,
+    serviceFee: 200,
+    settlementCycle: 'T+7',
+    participantConfigs: [
+      { participantId: 'P001', ratio: 60 },
+      { participantId: 'P002', ratio: 40 }
+    ]
+  });
+  sdk.previewSharing('OTHER_ORD_001');
+  sdk.confirmSharing({ orderId: 'OTHER_ORD_001' });
+
+  const summaryWithBatch = sdk.getReconciliationSummary(
+    new Date('2020-01-01'),
+    new Date(),
+    'BATCH202401'
+  );
+
+  if (summaryWithBatch.success && summaryWithBatch.data) {
+    const financialSummary = sdk.generateFinancialSummary(summaryWithBatch.data, '仅BATCH202401批次财务摘要');
+    if (financialSummary.success && financialSummary.data) {
+      console.log(`  批次 BATCH202401 财务摘要:`);
+      console.log(`    订单总数: ${summaryWithBatch.data.totalOrders}`);
+      console.log(`    产品金额合计: ¥${summaryWithBatch.data.totalAmount.toFixed(2)}`);
+      console.log(`    税额合计: ¥${summaryWithBatch.data.totalTax.toFixed(2)}`);
+
+      const expectedBatchAmount = 18000;
+      if (summaryWithBatch.data.totalOrders === 2 && Math.abs(summaryWithBatch.data.totalAmount - expectedBatchAmount) < 0.01) {
+        console.log(`  ✅ 批次财务摘要仅包含当前批次数据，未混入其他批次`);
+      } else {
+        console.log(`    注意: 期望订单数=2, 期望金额=¥${expectedBatchAmount.toFixed(2)}`);
+      }
+    }
+  }
+}
+console.log();
+
 console.log('========== 示例执行完成 ==========');
 console.log('\n已验证的功能点:');
 console.log('✅ 严格数字校验 (NaN, Infinity, 精度, 空值)');
@@ -745,4 +1062,10 @@ console.log('✅ 不存在订单状态 (NOT_FOUND 独立状态)');
 console.log('✅ CSV 导出 (订单维度/参与方维度)');
 console.log('✅ 空数据友好提示 (业务系统可直接展示)');
 console.log('✅ 财务实付合计验证 (含固定扣减)');
+console.log('✅ 结算单生成 (按批次/结算周期，含幂等)');
+console.log('✅ 结算单确认 (自动标记订单已结算)');
+console.log('✅ 入账流水查询 (按订单号/参与方/批次号)');
+console.log('✅ 结算单维度导出 (CSV/文本，按已结算/待结算/已撤销分组)');
+console.log('✅ 重算操作人备注 (完整记录审计日志)');
+console.log('✅ 批次财务摘要范围 (仅计算当前批次扣减和税额)');
 

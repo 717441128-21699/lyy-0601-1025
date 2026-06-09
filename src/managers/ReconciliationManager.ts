@@ -14,19 +14,28 @@ import {
   CsvExportOptions,
   CsvExportResult,
   CsvExportType,
-  ParticipantRole
+  ParticipantRole,
+  SettlementOrder,
+  SettlementStatus
 } from '../types';
 import { OrderManager } from './OrderManager';
 import { ParticipantManager } from './ParticipantManager';
+import { SettlementManager } from './SettlementManager';
 import { deepClone, formatCurrency, generateSummaryLine } from '../utils';
 
 export class ReconciliationManager {
   private orderManager: OrderManager;
   private participantManager: ParticipantManager;
+  private settlementManager: SettlementManager;
 
-  constructor(orderManager: OrderManager, participantManager: ParticipantManager) {
+  constructor(
+    orderManager: OrderManager,
+    participantManager: ParticipantManager,
+    settlementManager: SettlementManager
+  ) {
     this.orderManager = orderManager;
     this.participantManager = participantManager;
+    this.settlementManager = settlementManager;
   }
 
   private roundTo(value: number, decimals: number = 2): number {
@@ -686,9 +695,12 @@ export class ReconciliationManager {
     orders?: SharingOrder[]
   ): FinancialSummary {
     const period = `${summary.startDate.toLocaleDateString()} 至 ${summary.endDate.toLocaleDateString()}`;
-    const relevantOrders = orders || this.orderManager.getAllOrders().filter(
+    let relevantOrders = orders || this.orderManager.getAllOrders().filter(
       o => o.createdAt >= summary.startDate && o.createdAt <= summary.endDate
     );
+    if (summary.batchId) {
+      relevantOrders = relevantOrders.filter(o => o.batchId === summary.batchId);
+    }
     const totalDeduction = this.calculateTotalDeduction(relevantOrders);
     const actualPayment = summary.totalDistributable - totalDeduction - summary.totalTax;
     const participantAfterTaxTotal = summary.participantBreakdown.reduce((s, p) => s + p.totalAfterTax, 0);
@@ -748,6 +760,10 @@ export class ReconciliationManager {
       delimiter: options.delimiter || ',',
       emptyMessage: options.emptyMessage || '指定条件下无数据'
     };
+
+    if (opt.type === CsvExportType.SETTLEMENT_LEVEL) {
+      return this.exportSettlementToCsv(startDate, endDate, opt, batchId);
+    }
 
     const orders = this.orderManager
       .getAllOrders()
@@ -921,5 +937,232 @@ export class ReconciliationManager {
     }
 
     return { success: true, orders: deepClone(orders) };
+  }
+
+  private exportSettlementToCsv(
+    startDate: Date,
+    endDate: Date,
+    options: Required<CsvExportOptions>,
+    batchId?: string
+  ): { success: boolean; result?: CsvExportResult; error?: SharingError } {
+    let settlements = this.settlementManager.getAllSettlements()
+      .filter(s => s.generatedAt >= startDate && s.generatedAt <= endDate);
+
+    if (batchId) {
+      settlements = settlements.filter(s => s.batchId === batchId);
+    }
+
+    if (settlements.length === 0) {
+      return {
+        success: true,
+        result: {
+          content: options.emptyMessage || '指定时间段内无结算单数据，请检查查询条件',
+          rowCount: 0,
+          type: CsvExportType.SETTLEMENT_LEVEL,
+          generatedAt: new Date()
+        }
+      };
+    }
+
+    const settledSettlements = settlements.filter(s => s.status === SettlementStatus.CONFIRMED);
+    const pendingSettlements = settlements.filter(s => s.status === SettlementStatus.PENDING || s.status === SettlementStatus.DRAFT);
+    const cancelledSettlements = settlements.filter(s => s.status === SettlementStatus.CANCELLED);
+
+    let content = '';
+    let rowCount = 0;
+
+    const headers = [
+      '结算单ID',
+      '批次号',
+      '结算周期',
+      '标题',
+      '状态',
+      '订单数',
+      '产品金额合计',
+      '渠道费合计',
+      '服务费合计',
+      '可分配金额',
+      '固定扣减合计',
+      '税额合计',
+      '实付金额合计',
+      '生成时间',
+      '确认时间',
+      '操作人',
+      '备注'
+    ];
+
+    if (options.includeHeader) {
+      content += headers.map(h => this.formatCsvValue(h)).join(options.delimiter) + '\n';
+    }
+
+    const addSettlementRows = (list: SettlementOrder[]) => {
+      for (const s of list) {
+        const row = [
+          s.settlementId,
+          s.batchId || '',
+          s.settlementCycle || '',
+          s.title,
+          s.status,
+          s.totalOrders,
+          this.formatAmountCsv(s.totalAmount),
+          this.formatAmountCsv(s.totalChannelFee),
+          this.formatAmountCsv(s.totalServiceFee),
+          this.formatAmountCsv(s.totalDistributable),
+          this.formatAmountCsv(s.totalDeduction),
+          this.formatAmountCsv(s.totalTax),
+          this.formatAmountCsv(s.totalActualPayment),
+          s.generatedAt.toISOString(),
+          s.confirmedAt?.toISOString() || '',
+          s.operator || '',
+          s.remarks || ''
+        ];
+        content += row.map(v => this.formatCsvValue(v)).join(options.delimiter) + '\n';
+        rowCount++;
+      }
+    };
+
+    if (settledSettlements.length > 0) {
+      content += `\n===== 已结算 =====\n`;
+      addSettlementRows(settledSettlements);
+    }
+
+    if (pendingSettlements.length > 0) {
+      content += `\n===== 待结算 =====\n`;
+      addSettlementRows(pendingSettlements);
+    }
+
+    if (cancelledSettlements.length > 0) {
+      content += `\n===== 已撤销 =====\n`;
+      addSettlementRows(cancelledSettlements);
+    }
+
+    return {
+      success: true,
+      result: {
+        content,
+        rowCount,
+        type: CsvExportType.SETTLEMENT_LEVEL,
+        generatedAt: new Date()
+      }
+    };
+  }
+
+  exportSettlementSummary(
+    startDate: Date,
+    endDate: Date,
+    batchId?: string,
+    emptyMessage?: string
+  ): { success: boolean; result?: { content: string; settlementCount: number; generatedAt: Date }; error?: SharingError } {
+    const dateError = this.validateDateRange(startDate, endDate);
+    if (dateError) {
+      return { success: false, error: dateError };
+    }
+
+    let settlements = this.settlementManager.getAllSettlements()
+      .filter(s => s.generatedAt >= startDate && s.generatedAt <= endDate);
+
+    if (batchId) {
+      settlements = settlements.filter(s => s.batchId === batchId);
+    }
+
+    if (settlements.length === 0) {
+      return {
+        success: true,
+        result: {
+          content: emptyMessage || '指定时间段内无结算单数据，请检查查询条件',
+          settlementCount: 0,
+          generatedAt: new Date()
+        }
+      };
+    }
+
+    const settledSettlements = settlements.filter(s => s.status === SettlementStatus.CONFIRMED);
+    const pendingSettlements = settlements.filter(s => s.status === SettlementStatus.PENDING || s.status === SettlementStatus.DRAFT);
+    const cancelledSettlements = settlements.filter(s => s.status === SettlementStatus.CANCELLED);
+
+    const lines: string[] = [];
+    const width = 65;
+
+    lines.push('='.repeat(width));
+    lines.push('数据要素收益分账 - 结算单对账汇总');
+    lines.push('='.repeat(width));
+    lines.push('');
+    lines.push(`统计周期: ${startDate.toLocaleDateString()} ~ ${endDate.toLocaleDateString()}`);
+    lines.push(`生成时间: ${new Date().toLocaleString()}`);
+    lines.push(`结算单总数: ${settlements.length}`);
+    lines.push(`  - 已结算: ${settledSettlements.length} 笔`);
+    lines.push(`  - 待结算: ${pendingSettlements.length} 笔`);
+    lines.push(`  - 已撤销: ${cancelledSettlements.length} 笔`);
+    lines.push('');
+
+    const addSettlementSection = (title: string, list: SettlementOrder[], statusLabel: string) => {
+      if (list.length === 0) return;
+
+      lines.push('-'.repeat(width));
+      lines.push(`【${title}】共 ${list.length} 笔`);
+      lines.push('-'.repeat(width));
+      lines.push('');
+
+      for (const s of list) {
+        lines.push(`结算单: ${s.settlementId}`);
+        lines.push(`  标题: ${s.title}`);
+        lines.push(`  状态: ${statusLabel}`);
+        lines.push(`  批次: ${s.batchId || '无'}`);
+        lines.push(`  结算周期: ${s.settlementCycle || '无'}`);
+        lines.push(`  订单数: ${s.totalOrders} 笔`);
+        lines.push(generateSummaryLine('  产品金额', s.totalAmount, width));
+        lines.push(generateSummaryLine('  渠道费', s.totalChannelFee, width));
+        lines.push(generateSummaryLine('  服务费', s.totalServiceFee, width));
+        lines.push(generateSummaryLine('  可分配金额', s.totalDistributable, width));
+        lines.push(generateSummaryLine('  固定扣减', s.totalDeduction, width));
+        lines.push(generateSummaryLine('  税额', s.totalTax, width));
+        lines.push('  ' + '='.repeat(width - 2));
+        lines.push(generateSummaryLine('  实付金额', s.totalActualPayment, width));
+        lines.push('');
+
+        lines.push(`  参与方明细 (${s.participantItems.length} 方):`);
+        for (const p of s.participantItems) {
+          lines.push(`    [${p.role}] ${p.participantName} (${p.participantId}):`);
+          lines.push(generateSummaryLine('      税前金额', p.preTaxAmount, width - 6));
+          lines.push(generateSummaryLine('      税额', p.taxAmount, width - 6));
+          lines.push(generateSummaryLine('      税后应付', p.afterTaxAmount, width - 6));
+          lines.push(`      订单: ${p.orderIds.join(', ')}`);
+          lines.push('');
+        }
+
+        lines.push(`  操作信息:`);
+        lines.push(`    生成时间: ${s.generatedAt.toLocaleString()}`);
+        if (s.confirmedAt) {
+          lines.push(`    确认时间: ${s.confirmedAt.toLocaleString()}`);
+        }
+        if (s.cancelledAt) {
+          lines.push(`    撤销时间: ${s.cancelledAt.toLocaleString()}`);
+        }
+        if (s.operator) {
+          lines.push(`    操作人: ${s.operator}`);
+        }
+        if (s.remarks) {
+          lines.push(`    备注: ${s.remarks}`);
+        }
+        lines.push('');
+      }
+    };
+
+    addSettlementSection('已结算', settledSettlements, '已结算');
+    addSettlementSection('待结算', pendingSettlements, '待结算');
+    addSettlementSection('已撤销', cancelledSettlements, '已撤销');
+
+    lines.push('='.repeat(width));
+    lines.push('汇总完成');
+    lines.push('='.repeat(width));
+
+    return {
+      success: true,
+      result: {
+        content: lines.join('\n'),
+        settlementCount: settlements.length,
+        generatedAt: new Date()
+      }
+    };
   }
 }

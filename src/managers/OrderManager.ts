@@ -581,7 +581,9 @@ export class OrderManager {
   }
 
   recalculateSharing(
-    orderId: string
+    orderId: string,
+    operator?: string,
+    remark?: string
   ): { success: boolean; result?: SharingPreviewResult; error?: SharingError } {
     if (!orderId || typeof orderId !== 'string' || orderId.trim() === '') {
       return {
@@ -641,8 +643,8 @@ export class OrderManager {
       OperationType.RECALCULATE,
       previousStatus,
       SharingStatus.RECALCULATED,
-      undefined,
-      undefined,
+      operator,
+      remark,
       {
         distributableAmount: result!.distributableAmount,
         totalTax: result!.totalTax

@@ -28,7 +28,10 @@ export enum ErrorCode {
   CALCULATION_ERROR = 'CALCULATION_ERROR',
   INVALID_PARAMETER = 'INVALID_PARAMETER',
   IDEMPOTENT_BATCH_EXISTS = 'IDEMPOTENT_BATCH_EXISTS',
-  NO_DATA = 'NO_DATA'
+  NO_DATA = 'NO_DATA',
+  SETTLEMENT_NOT_FOUND = 'SETTLEMENT_NOT_FOUND',
+  SETTLEMENT_ALREADY_CONFIRMED = 'SETTLEMENT_ALREADY_CONFIRMED',
+  SETTLEMENT_ENTRY_NOT_FOUND = 'SETTLEMENT_ENTRY_NOT_FOUND'
 }
 
 export interface Participant {
@@ -316,7 +319,132 @@ export interface BatchConfirmResult {
 
 export enum CsvExportType {
   ORDER_LEVEL = 'ORDER_LEVEL',
-  PARTICIPANT_LEVEL = 'PARTICIPANT_LEVEL'
+  PARTICIPANT_LEVEL = 'PARTICIPANT_LEVEL',
+  SETTLEMENT_LEVEL = 'SETTLEMENT_LEVEL'
+}
+
+export enum SettlementStatus {
+  DRAFT = 'DRAFT',
+  PENDING = 'PENDING',
+  CONFIRMED = 'CONFIRMED',
+  CANCELLED = 'CANCELLED'
+}
+
+export enum SettlementEntryType {
+  CONFIRM = 'CONFIRM',
+  CANCEL = 'CANCEL',
+  RECALCULATE = 'RECALCULATE',
+  SETTLE = 'SETTLE'
+}
+
+export interface SettlementOrderParticipantItem {
+  participantId: string;
+  participantName: string;
+  role: ParticipantRole;
+  baseAmount: number;
+  totalDeduction: number;
+  preTaxAmount: number;
+  taxAmount: number;
+  taxRate: number;
+  afterTaxAmount: number;
+  finalAmount: number;
+  orderCount: number;
+  orderIds: string[];
+}
+
+export interface SettlementOrderOrderItem {
+  orderId: string;
+  productId: string;
+  productName: string;
+  orderAmount: number;
+  channelFee: number;
+  serviceFee: number;
+  distributableAmount: number;
+  taxAmount: number;
+  totalDeduction: number;
+  actualPayment: number;
+  status: SharingStatus;
+  participantBreakdown: {
+    participantId: string;
+    participantName: string;
+    preTaxAmount: number;
+    taxAmount: number;
+    afterTaxAmount: number;
+  }[];
+}
+
+export interface SettlementOrder {
+  settlementId: string;
+  batchId?: string;
+  settlementCycle?: string;
+  title: string;
+  status: SettlementStatus;
+  totalOrders: number;
+  totalAmount: number;
+  totalChannelFee: number;
+  totalServiceFee: number;
+  totalDistributable: number;
+  totalDeduction: number;
+  totalTax: number;
+  totalActualPayment: number;
+  participantItems: SettlementOrderParticipantItem[];
+  orderItems: SettlementOrderOrderItem[];
+  generatedAt: Date;
+  confirmedAt?: Date;
+  cancelledAt?: Date;
+  operator?: string;
+  remarks?: string;
+}
+
+export interface SettlementEntry {
+  entryId: string;
+  settlementId?: string;
+  orderId: string;
+  participantId?: string;
+  batchId?: string;
+  entryType: SettlementEntryType;
+  amount: number;
+  taxAmount: number;
+  deductionAmount: number;
+  previousStatus: SharingStatus;
+  newStatus: SharingStatus;
+  operator?: string;
+  operationTime: Date;
+  remarks?: string;
+  reversedBy?: string;
+  reversedAt?: Date;
+}
+
+export interface SettlementEntryQuery {
+  orderId?: string;
+  participantId?: string;
+  batchId?: string;
+  settlementId?: string;
+  entryType?: SettlementEntryType;
+  startDate?: Date;
+  endDate?: Date;
+}
+
+export interface GenerateSettlementRequest {
+  settlementId?: string;
+  batchId?: string;
+  settlementCycle?: string;
+  title?: string;
+  idempotentKey?: string;
+  operator?: string;
+  remarks?: string;
+}
+
+export interface ConfirmSettlementRequest {
+  settlementId: string;
+  operator?: string;
+  confirmRemark?: string;
+}
+
+export interface RecalculateRequest {
+  orderId: string;
+  operator?: string;
+  remark?: string;
 }
 
 export interface CsvExportOptions {

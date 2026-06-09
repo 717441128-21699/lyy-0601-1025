@@ -20,13 +20,20 @@ import {
   AuditLogEntry,
   CsvExportOptions,
   CsvExportResult,
-  CsvExportType
+  CsvExportType,
+  SettlementOrder,
+  SettlementEntry,
+  SettlementEntryQuery,
+  GenerateSettlementRequest,
+  ConfirmSettlementRequest,
+  RecalculateRequest
 } from './types';
 import { SharingCalculator } from './engine/SharingCalculator';
 import { ParticipantManager } from './managers/ParticipantManager';
 import { OrderManager } from './managers/OrderManager';
 import { ReconciliationManager } from './managers/ReconciliationManager';
 import { AuditLogManager } from './managers/AuditLogManager';
+import { SettlementManager } from './managers/SettlementManager';
 
 export interface SDKOptions {
   defaultTaxRate?: number;
@@ -38,6 +45,7 @@ export class RevenueSharingSDK {
   private participantManager: ParticipantManager;
   private auditLogManager: AuditLogManager;
   private orderManager: OrderManager;
+  private settlementManager: SettlementManager;
   private reconciliationManager: ReconciliationManager;
   private options: SDKOptions;
 
@@ -56,9 +64,15 @@ export class RevenueSharingSDK {
       this.participantManager,
       this.auditLogManager
     );
+    this.settlementManager = new SettlementManager(
+      this.orderManager,
+      this.participantManager,
+      this.auditLogManager
+    );
     this.reconciliationManager = new ReconciliationManager(
       this.orderManager,
-      this.participantManager
+      this.participantManager,
+      this.settlementManager
     );
   }
 
@@ -175,8 +189,109 @@ export class RevenueSharingSDK {
     return this.failure(result.error!);
   }
 
-  recalculateSharing(orderId: string): SharingResponse<SharingPreviewResult> {
-    const result = this.orderManager.recalculateSharing(orderId);
+  recalculateSharing(request: RecalculateRequest | string): SharingResponse<SharingPreviewResult> {
+    let orderId: string;
+    let operator: string | undefined;
+    let remark: string | undefined;
+
+    if (typeof request === 'string') {
+      orderId = request;
+    } else {
+      orderId = request.orderId;
+      operator = request.operator;
+      remark = request.remark;
+    }
+
+    const result = this.orderManager.recalculateSharing(orderId, operator, remark);
+    if (result.success && result.result) {
+      return this.success(result.result);
+    }
+    return this.failure(result.error!);
+  }
+
+  generateSettlement(request: GenerateSettlementRequest): SharingResponse<{ settlement: SettlementOrder; isIdempotent: boolean }> {
+    const result = this.settlementManager.generateSettlement(request);
+    if (result.success && result.settlement) {
+      return this.success({ settlement: result.settlement, isIdempotent: result.isIdempotent });
+    }
+    return this.failure(result.error!);
+  }
+
+  confirmSettlement(request: ConfirmSettlementRequest): SharingResponse<SettlementOrder> {
+    const result = this.settlementManager.confirmSettlement(request);
+    if (result.success && result.settlement) {
+      return this.success(result.settlement);
+    }
+    return this.failure(result.error!);
+  }
+
+  cancelSettlement(settlementId: string, operator?: string, cancelReason?: string): SharingResponse<SettlementOrder> {
+    const result = this.settlementManager.cancelSettlement(settlementId, operator, cancelReason);
+    if (result.success && result.settlement) {
+      return this.success(result.settlement);
+    }
+    return this.failure(result.error!);
+  }
+
+  getSettlement(settlementId: string): SharingResponse<SettlementOrder> {
+    const result = this.settlementManager.getSettlement(settlementId);
+    if (result.success && result.settlement) {
+      return this.success(result.settlement);
+    }
+    return this.failure(result.error!);
+  }
+
+  getAllSettlements(): SharingResponse<SettlementOrder[]> {
+    return this.success(this.settlementManager.getAllSettlements());
+  }
+
+  getSettlementsByBatch(batchId: string): SharingResponse<SettlementOrder[]> {
+    return this.success(this.settlementManager.getSettlementsByBatch(batchId));
+  }
+
+  getSettlementsByCycle(settlementCycle: string): SharingResponse<SettlementOrder[]> {
+    return this.success(this.settlementManager.getSettlementsByCycle(settlementCycle));
+  }
+
+  querySettlementEntries(query: SettlementEntryQuery): SharingResponse<SettlementEntry[]> {
+    const result = this.settlementManager.querySettlementEntries(query);
+    if (result.success && result.entries) {
+      return this.success(result.entries);
+    }
+    return this.failure(result.error!);
+  }
+
+  getSettlementEntriesByOrder(orderId: string): SharingResponse<SettlementEntry[]> {
+    const result = this.settlementManager.getSettlementEntriesByOrder(orderId);
+    if (result.success && result.entries) {
+      return this.success(result.entries);
+    }
+    return this.failure(result.error!);
+  }
+
+  getSettlementEntriesByParticipant(participantId: string): SharingResponse<SettlementEntry[]> {
+    const result = this.settlementManager.getSettlementEntriesByParticipant(participantId);
+    if (result.success && result.entries) {
+      return this.success(result.entries);
+    }
+    return this.failure(result.error!);
+  }
+
+  getSettlementEntriesByBatch(batchId: string): SharingResponse<SettlementEntry[]> {
+    const result = this.settlementManager.getSettlementEntriesByBatch(batchId);
+    if (result.success && result.entries) {
+      return this.success(result.entries);
+    }
+    return this.failure(result.error!);
+  }
+
+  exportSettlementSummary(
+    startDate: Date,
+    endDate: Date,
+    batchId?: string,
+    emptyMessage?: string
+  ): SharingResponse<{ content: string; settlementCount: number; generatedAt: Date }> {
+    const result = this.reconciliationManager.exportSettlementSummary(startDate, endDate, batchId, emptyMessage);
     if (result.success && result.result) {
       return this.success(result.result);
     }
