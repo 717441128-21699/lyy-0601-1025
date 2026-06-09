@@ -11,7 +11,12 @@ import {
   CancelRequest,
   BatchSummary,
   ReconciliationSummary,
-  ErrorCode
+  ErrorCode,
+  BatchConfirmRequest,
+  BatchConfirmResult,
+  ReconciliationGroupBy,
+  DetailedReconciliation,
+  FinancialSummary
 } from './types';
 import { SharingCalculator } from './engine/SharingCalculator';
 import { ParticipantManager } from './managers/ParticipantManager';
@@ -143,6 +148,14 @@ export class RevenueSharingSDK {
     return this.failure(result.error!);
   }
 
+  batchConfirmSharing(request: BatchConfirmRequest): SharingResponse<BatchConfirmResult> {
+    const result = this.orderManager.batchConfirmSharing(request);
+    if (result.success && result.result) {
+      return this.success(result.result);
+    }
+    return this.failure(result.error!);
+  }
+
   cancelSharing(request: CancelRequest): SharingResponse<SharingOrder> {
     const result = this.orderManager.cancelSharing(request);
     if (result.success && result.order) {
@@ -244,6 +257,32 @@ export class RevenueSharingSDK {
       return this.success(result.summary);
     }
     return this.failure(result.error!);
+  }
+
+  getDetailedReconciliation(
+    startDate: Date,
+    endDate: Date,
+    groupBy: ReconciliationGroupBy = ReconciliationGroupBy.PARTICIPANT,
+    batchId?: string
+  ): SharingResponse<DetailedReconciliation> {
+    const result = this.reconciliationManager.getDetailedReconciliation(
+      startDate,
+      endDate,
+      groupBy,
+      batchId
+    );
+    if (result.success && result.result) {
+      return this.success(result.result);
+    }
+    return this.failure(result.error!);
+  }
+
+  generateFinancialSummary(
+    summary: ReconciliationSummary,
+    title?: string
+  ): SharingResponse<FinancialSummary> {
+    const result = this.reconciliationManager.generateFinancialSummary(summary, title);
+    return this.success(result);
   }
 
   calculateSharing(

@@ -1,4 +1,4 @@
-import { RevenueSharingSDK, ParticipantRole, SharingStatus, ErrorCode } from '../src';
+import { RevenueSharingSDK, ParticipantRole, SharingStatus, ErrorCode, ReconciliationGroupBy, BatchConfirmCategory } from '../src';
 
 const sdk = new RevenueSharingSDK();
 
@@ -290,6 +290,272 @@ if (recalcResult.success) {
   recalcResult.data?.participantResults.forEach((pr) => {
     console.log(`  ${pr.participantName}: ¥${pr.finalAmount.toFixed(2)} (${pr.ratio}%)`);
   });
+  console.log();
 }
 
-console.log('\n========== 示例执行完成 ==========');
+console.log('--- 14. 严格数字校验测试 ---');
+console.log('  14.1 NaN 测试:');
+const nanResult = sdk.validateAmounts(NaN as any, 0, 0);
+if (!nanResult.success) {
+  console.log(`    ✅ NaN 正确拦截: ${nanResult.error?.message}`);
+}
+
+console.log('  14.2 Infinity 测试:');
+const infResult = sdk.validateAmounts(Infinity as any, 0, 0);
+if (!infResult.success) {
+  console.log(`    ✅ Infinity 正确拦截: ${infResult.error?.message}`);
+}
+
+console.log('  14.3 小数精度超限测试（金额3位小数）:');
+const precisionResult = sdk.validateAmounts(100.123, 0, 0);
+if (!precisionResult.success) {
+  console.log(`    ✅ 精度超限正确拦截: ${precisionResult.error?.message}`);
+}
+
+console.log('  14.4 空值测试:');
+const nullResult = sdk.validateAmounts(null as any, 0, 0);
+if (!nullResult.success) {
+  console.log(`    ✅ 空值正确拦截: ${nullResult.error?.message}`);
+}
+
+console.log('  14.5 比例精度超限测试（5位小数）:');
+const ratioPrecisionResult = sdk.validateParticipantConfigs([
+  { participantId: 'P001', ratio: 50.12345 },
+  { participantId: 'P002', ratio: 49.87655 }
+]);
+if (!ratioPrecisionResult.success) {
+  console.log(`    ✅ 比例精度正确拦截: ${ratioPrecisionResult.error?.message}`);
+}
+
+console.log('  14.6 税率超限测试（超过100%）:');
+const badTaxResult = sdk.addParticipant({
+  id: 'BAD_TAX',
+  name: '坏税率测试',
+  role: ParticipantRole.OTHER,
+  taxRate: 120,
+  bankAccount: 'test'
+});
+if (!badTaxResult.success) {
+  console.log(`    ✅ 税率超限正确拦截: ${badTaxResult.error?.message}`);
+}
+console.log();
+
+console.log('--- 15. 深拷贝验证测试 ---');
+console.log('  15.1 外部修改参与方对象不影响内部数据:');
+const externalParticipant = {
+  id: 'P005',
+  name: '外部参与方',
+  role: ParticipantRole.OTHER,
+  taxRate: 6,
+  bankAccount: 'test'
+};
+sdk.addParticipant(externalParticipant);
+externalParticipant.name = '被修改的名称';
+externalParticipant.taxRate = 10;
+const storedParticipant = sdk.getParticipant('P005');
+if (storedParticipant.success && storedParticipant.data?.name === '外部参与方') {
+  console.log(`    ✅ 深拷贝生效，内部数据未被修改: ${storedParticipant.data.name}`);
+}
+
+console.log('  15.2 查询返回的订单修改不影响内部数据:');
+const queriedOrder = sdk.getOrder(orderId);
+if (queriedOrder.success && queriedOrder.data) {
+  (queriedOrder.data as any).totalAmount = 99999;
+  (queriedOrder.data as any).productName = '被篡改的名称';
+  const freshOrder = sdk.getOrder(orderId);
+  if (freshOrder.success && freshOrder.data?.totalAmount === 10000) {
+    console.log(`    ✅ 查询返回副本，内部数据未被篡改: 金额=${freshOrder.data.totalAmount}, 名称=${freshOrder.data.productName}`);
+  }
+}
+
+console.log('  15.3 外部修改参与方配置数组不影响订单:');
+const externalConfigs = [
+  { participantId: 'P001', ratio: 50 },
+  { participantId: 'P002', ratio: 50 }
+];
+const newOrderId = 'DEEP_COPY_TEST';
+sdk.registerOrder({
+  orderId: newOrderId,
+  productId: 'TEST',
+  productName: '深拷贝测试订单',
+  totalAmount: 1000,
+  channelFee: 0,
+  serviceFee: 0,
+  participantConfigs: externalConfigs,
+  settlementCycle: 'T+7'
+});
+sdk.previewSharing(newOrderId);
+externalConfigs[0].ratio = 100;
+externalConfigs[1].ratio = 0;
+const newOrder = sdk.getOrder(newOrderId);
+if (newOrder.success && newOrder.data?.participantConfigs[0].ratio === 50) {
+  console.log(`    ✅ 配置数组深拷贝生效，内部比例未被修改: ${newOrder.data.participantConfigs[0].ratio}%`);
+}
+console.log();
+
+console.log('--- 16. 批量确认入账测试 ---');
+const batchOrderIds: string[] = [];
+for (let i = 1; i <= 5; i++) {
+  const oid = `BATCH_ORD_${i}`;
+  batchOrderIds.push(oid);
+  sdk.registerOrder({
+    orderId: oid,
+    batchId: 'BATCH_CONFIRM_TEST',
+    productId: 'TEST',
+    productName: `批量测试订单${i}`,
+    totalAmount: 1000 * i,
+    channelFee: 0,
+    serviceFee: 0,
+    participantConfigs: [
+      { participantId: 'P001', ratio: 60 },
+      { participantId: 'P002', ratio: 40 }
+    ],
+    settlementCycle: 'T+7'
+  });
+  sdk.previewSharing(oid);
+}
+
+sdk.confirmSharing({ orderId: batchOrderIds[0] });
+
+const batchConfirmResult = sdk.batchConfirmSharing({
+  orderIds: [
+    batchOrderIds[0],
+    batchOrderIds[1],
+    batchOrderIds[2],
+    cancelOrderId,
+    'NON_EXIST_ORDER'
+  ],
+  operator: 'batch_admin',
+  confirmRemark: '批量确认'
+});
+
+if (batchConfirmResult.success && batchConfirmResult.data) {
+  const result = batchConfirmResult.data;
+  console.log(`批量确认完成: 总${result.totalCount}笔，成功${result.successCount}笔，失败${result.failedCount}笔`);
+  console.log();
+
+  const categoryLabels: Record<BatchConfirmCategory, string> = {
+    [BatchConfirmCategory.SUCCESS]: '✅ 确认成功',
+    [BatchConfirmCategory.DUPLICATE]: '⚠️  重复确认',
+    [BatchConfirmCategory.CANCELLED]: '🚫 已取消',
+    [BatchConfirmCategory.FAILED]: '❌ 确认失败',
+    [BatchConfirmCategory.NOT_FOUND]: '❓ 订单不存在'
+  };
+
+  for (const category of Object.values(BatchConfirmCategory)) {
+    const items = result.items.filter((i: any) => i.category === category);
+    if (items.length > 0) {
+      console.log(`${categoryLabels[category]} (${items.length}笔):`);
+      for (const item of items) {
+        const reason = item.errorMessage ? ` - ${item.errorMessage}` : '';
+        console.log(`  ${item.orderId}: ${item.finalStatus}${reason}`);
+      }
+      console.log();
+    }
+  }
+}
+
+console.log('--- 17. 多维度对账测试 ---');
+const startDate = new Date(2020, 0, 1);
+const endDate = new Date();
+
+console.log('  17.1 按参与方分组对账:');
+const reconByParticipant = sdk.getDetailedReconciliation(startDate, endDate, ReconciliationGroupBy.PARTICIPANT);
+if (reconByParticipant.success && reconByParticipant.data) {
+  const dr = reconByParticipant.data;
+  console.log(`    分组数: ${dr.groups.length}`);
+  console.log(`    金额校验: ${dr.verification.amountMatches ? '✅ 通过' : '❌ 失败'}`);
+  console.log(`    税额校验: ${dr.verification.taxMatches ? '✅ 通过' : '❌ 失败'}`);
+  dr.verification.details.forEach((d) => console.log(`      - ${d}`));
+  console.log();
+
+  console.log('  财务对账摘要文本（前300字符）:');
+  console.log('    ' + dr.financialSummaryText.substring(0, 300).replace(/\n/g, '\n    '));
+  console.log('    ...（省略）\n');
+}
+
+console.log('  17.2 按结算周期分组对账:');
+const reconByCycle = sdk.getDetailedReconciliation(startDate, endDate, ReconciliationGroupBy.SETTLEMENT_CYCLE);
+if (reconByCycle.success && reconByCycle.data) {
+  const dr = reconByCycle.data;
+  console.log(`    分组数: ${dr.groups.length}`);
+  dr.groups.forEach((g) => {
+    console.log(`    ${g.groupName}: ${g.orderCount}笔，税后合计 ¥${g.totalAfterTax.toFixed(2)}`);
+  });
+  console.log();
+}
+
+console.log('  17.3 按状态分组对账:');
+const reconByStatus = sdk.getDetailedReconciliation(startDate, endDate, ReconciliationGroupBy.STATUS);
+if (reconByStatus.success && reconByStatus.data) {
+  const dr = reconByStatus.data;
+  console.log(`    分组数: ${dr.groups.length}`);
+  dr.groups.forEach((g) => {
+    console.log(`    ${g.groupName}: ${g.orderCount}笔，金额 ¥${g.totalAmount.toFixed(2)}`);
+  });
+  console.log();
+}
+
+console.log('  17.4 财务结构化摘要:');
+const baseRecon = sdk.getReconciliationSummary(startDate, endDate);
+if (baseRecon.success && baseRecon.data) {
+  const fs = sdk.generateFinancialSummary(baseRecon.data, '测试对账');
+  if (fs.success && fs.data) {
+    const data = fs.data;
+    console.log(`    标题: ${data.title}`);
+    console.log(`    周期: ${data.period}`);
+    console.log('    明细:');
+    data.lines.forEach((line) => {
+      if (line.label) {
+        const indent = '  '.repeat(line.indent || 0);
+        console.log(`      ${indent}${line.label}: ¥${line.amount.toFixed(2)}`);
+      }
+    });
+    console.log(`    合计: ${data.totalLine.label}: ¥${data.totalLine.amount.toFixed(2)}`);
+    console.log();
+  }
+}
+
+console.log('--- 18. 更多边界测试 ---');
+console.log('  18.1 固定扣减金额精度测试:');
+const fixedPrecisionTest = sdk.validateParticipantConfigs([
+  { participantId: 'P001', ratio: 50, fixedAmount: 10.123 },
+  { participantId: 'P002', ratio: 50 }
+]);
+if (!fixedPrecisionTest.success) {
+  console.log(`    ✅ 固定扣减精度正确拦截: ${fixedPrecisionTest.error?.message}`);
+}
+
+console.log('  18.2 参与方ID重复测试:');
+const duplicateIdTest = sdk.addParticipant({
+  id: 'P001',
+  name: '重复ID',
+  role: ParticipantRole.OTHER,
+  taxRate: 6,
+  bankAccount: 'test'
+});
+if (!duplicateIdTest.success) {
+  console.log(`    ✅ 重复ID正确拦截: ${duplicateIdTest.error?.message}`);
+}
+
+console.log('  18.3 空参与方配置测试:');
+const emptyConfigsTest = sdk.validateParticipantConfigs([]);
+if (!emptyConfigsTest.success) {
+  console.log(`    ✅ 空配置正确拦截: ${emptyConfigsTest.error?.message}`);
+}
+
+console.log('  18.4 批次号为空测试:');
+const emptyBatchTest = sdk.getBatchSummary('');
+if (!emptyBatchTest.success) {
+  console.log(`    ✅ 空批次号正确拦截: ${emptyBatchTest.error?.message}`);
+}
+console.log();
+
+console.log('========== 示例执行完成 ==========');
+console.log('\n已验证的功能点:');
+console.log('✅ 严格数字校验 (NaN, Infinity, 精度, 空值)');
+console.log('✅ 深拷贝数据保护 (参与方、订单、配置数组)');
+console.log('✅ 批量确认入账 (成功/重复/已取消/失败/不存在分类)');
+console.log('✅ 多维度对账 (参与方/结算周期/状态分组)');
+console.log('✅ 财务摘要文本生成');
+console.log('✅ 金额合计与税额合计一致性校验');

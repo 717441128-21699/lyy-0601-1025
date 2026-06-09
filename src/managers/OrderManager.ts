@@ -6,10 +6,16 @@ import {
   RegisterOrderRequest,
   SharingPreviewResult,
   ConfirmRequest,
-  CancelRequest
+  CancelRequest,
+  BatchConfirmRequest,
+  BatchConfirmResult,
+  BatchConfirmItemResult,
+  BatchConfirmCategory,
+  ParticipantConfig
 } from '../types';
 import { SharingCalculator } from '../engine/SharingCalculator';
 import { ParticipantManager } from './ParticipantManager';
+import { deepClone, validateAmount, validateNumber } from '../utils';
 
 export class OrderManager {
   private orders: Map<string, SharingOrder> = new Map();
@@ -21,17 +27,62 @@ export class OrderManager {
     this.participantManager = participantManager;
   }
 
-  registerOrder(
-    request: RegisterOrderRequest
-  ): { success: boolean; order?: SharingOrder; error?: SharingError } {
-    if (this.orders.has(request.orderId)) {
+  private validateRegisterRequest(request: RegisterOrderRequest): SharingError | null {
+    if (!request || typeof request !== 'object') {
       return {
-        success: false,
-        error: {
+        code: ErrorCode.INVALID_PARAMETER,
+        message: '订单登记请求不能为空且必须是对象',
+        details: { request }
+      };
+    }
+
+    if (!request.orderId || typeof request.orderId !== 'string' || request.orderId.trim() === '') {
+      return {
+        code: ErrorCode.INVALID_PARAMETER,
+        message: '订单ID不能为空且必须是字符串',
+        details: { orderId: request.orderId, type: typeof request.orderId }
+      };
+    }
+
+    if (!request.productId || typeof request.productId !== 'string' || request.productId.trim() === '') {
+      return {
+        code: ErrorCode.INVALID_PARAMETER,
+        message: '产品ID不能为空且必须是字符串',
+        details: { productId: request.productId, type: typeof request.productId }
+      };
+    }
+
+    if (!request.productName || typeof request.productName !== 'string' || request.productName.trim() === '') {
+      return {
+        code: ErrorCode.INVALID_PARAMETER,
+        message: '产品名称不能为空且必须是字符串',
+        details: { productName: request.productName, type: typeof request.productName }
+      };
+    }
+
+    if (!request.settlementCycle || typeof request.settlementCycle !== 'string' || request.settlementCycle.trim() === '') {
+      return {
+        code: ErrorCode.INVALID_PARAMETER,
+        message: '结算周期不能为空且必须是字符串',
+        details: { settlementCycle: request.settlementCycle, type: typeof request.settlementCycle }
+      };
+    }
+
+    if (request.batchId !== undefined && request.batchId !== null) {
+      if (typeof request.batchId !== 'string' || request.batchId.trim() === '') {
+        return {
           code: ErrorCode.INVALID_PARAMETER,
-          message: `订单 ${request.orderId} 已存在`,
-          details: { orderId: request.orderId }
-        }
+          message: '批次号必须是非空字符串',
+          details: { batchId: request.batchId, type: typeof request.batchId }
+        };
+      }
+    }
+
+    if (!request.participantConfigs || !Array.isArray(request.participantConfigs)) {
+      return {
+        code: ErrorCode.INVALID_PARAMETER,
+        message: '参与方配置必须是非空数组',
+        details: { participantConfigs: request.participantConfigs, type: typeof request.participantConfigs }
       };
     }
 
@@ -40,16 +91,34 @@ export class OrderManager {
       request.channelFee,
       request.serviceFee
     );
-    if (amountError) {
-      return { success: false, error: amountError };
-    }
+    if (amountError) return amountError;
 
     const configError = this.calculator.validateParticipantConfigs(
       request.participantConfigs,
       this.participantManager.getParticipantsMap()
     );
-    if (configError) {
-      return { success: false, error: configError };
+    if (configError) return configError;
+
+    return null;
+  }
+
+  registerOrder(
+    request: RegisterOrderRequest
+  ): { success: boolean; order?: SharingOrder; error?: SharingError } {
+    const validationError = this.validateRegisterRequest(request);
+    if (validationError) {
+      return { success: false, error: validationError };
+    }
+
+    if (this.orders.has(request.orderId)) {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: `订单 ${request.orderId} 已存在，请勿重复登记`,
+          details: { orderId: request.orderId }
+        }
+      };
     }
 
     const distributableAmount = request.totalAmount - request.channelFee - request.serviceFee;
@@ -63,7 +132,7 @@ export class OrderManager {
       channelFee: request.channelFee,
       serviceFee: request.serviceFee,
       distributableAmount,
-      participantConfigs: request.participantConfigs,
+      participantConfigs: deepClone(request.participantConfigs),
       settlementCycle: request.settlementCycle,
       status: SharingStatus.PENDING,
       createdAt: new Date(),
@@ -71,12 +140,23 @@ export class OrderManager {
     };
 
     this.orders.set(request.orderId, order);
-    return { success: true, order };
+    return { success: true, order: deepClone(order) };
   }
 
   previewSharing(
     orderId: string
   ): { success: boolean; result?: SharingPreviewResult; error?: SharingError } {
+    if (!orderId || typeof orderId !== 'string' || orderId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '订单ID不能为空且必须是字符串',
+          details: { orderId, type: typeof orderId }
+        }
+      };
+    }
+
     const order = this.orders.get(orderId);
     if (!order) {
       return {
@@ -103,15 +183,102 @@ export class OrderManager {
       return { success: false, error };
     }
 
-    order.previewResult = result;
+    order.previewResult = deepClone(result!);
     order.status = SharingStatus.PREVIEWED;
 
-    return { success: true, result };
+    return { success: true, result: deepClone(result!) };
+  }
+
+  private doConfirm(order: SharingOrder, operator?: string, confirmRemark?: string): BatchConfirmItemResult {
+    if (order.status === SharingStatus.CONFIRMED || order.status === SharingStatus.SETTLED) {
+      const error = {
+        code: ErrorCode.DUPLICATE_CONFIRM,
+        message: `订单 ${order.orderId} 已确认/已结算，请勿重复操作`,
+        details: { orderId: order.orderId, currentStatus: order.status }
+      };
+      return {
+        orderId: order.orderId,
+        success: false,
+        finalStatus: order.status,
+        category: BatchConfirmCategory.DUPLICATE,
+        errorMessage: error.message,
+        error,
+        confirmedAt: order.confirmedAt
+      };
+    }
+
+    if (order.status === SharingStatus.CANCELLED) {
+      const error = {
+        code: ErrorCode.INVALID_STATUS,
+        message: `订单 ${order.orderId} 已取消，无法确认`,
+        details: { orderId: order.orderId, currentStatus: order.status }
+      };
+      return {
+        orderId: order.orderId,
+        success: false,
+        finalStatus: order.status,
+        category: BatchConfirmCategory.CANCELLED,
+        errorMessage: error.message,
+        error
+      };
+    }
+
+    if (!order.previewResult) {
+      const previewResult = this.previewSharing(order.orderId);
+      if (!previewResult.success || !previewResult.result) {
+        return {
+          orderId: order.orderId,
+          success: false,
+          finalStatus: order.status,
+          category: BatchConfirmCategory.FAILED,
+          errorMessage: previewResult.error?.message || '预览失败',
+          error: previewResult.error
+        };
+      }
+    }
+
+    order.status = SharingStatus.CONFIRMED;
+    order.confirmedAt = new Date();
+    if (confirmRemark) {
+      order.remarks = order.remarks
+        ? `${order.remarks}; ${confirmRemark}`
+        : confirmRemark;
+    }
+
+    return {
+      orderId: order.orderId,
+      success: true,
+      finalStatus: order.status,
+      category: BatchConfirmCategory.SUCCESS,
+      confirmedAt: order.confirmedAt
+    };
   }
 
   confirmSharing(
     request: ConfirmRequest
   ): { success: boolean; order?: SharingOrder; error?: SharingError } {
+    if (!request || typeof request !== 'object') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '确认请求不能为空且必须是对象',
+          details: { request }
+        }
+      };
+    }
+
+    if (!request.orderId || typeof request.orderId !== 'string' || request.orderId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '订单ID不能为空且必须是字符串',
+          details: { orderId: request.orderId, type: typeof request.orderId }
+        }
+      };
+    }
+
     const order = this.orders.get(request.orderId);
     if (!order) {
       return {
@@ -124,49 +291,155 @@ export class OrderManager {
       };
     }
 
-    if (order.status === SharingStatus.CONFIRMED || order.status === SharingStatus.SETTLED) {
+    const result = this.doConfirm(order, request.operator, request.confirmRemark);
+    if (result.success) {
+      return { success: true, order: deepClone(order) };
+    }
+    return { success: false, error: result.error };
+  }
+
+  batchConfirmSharing(
+    request: BatchConfirmRequest
+  ): { success: boolean; result?: BatchConfirmResult; error?: SharingError } {
+    if (!request || typeof request !== 'object') {
       return {
         success: false,
         error: {
-          code: ErrorCode.DUPLICATE_CONFIRM,
-          message: `订单 ${request.orderId} 已确认，请勿重复操作`,
-          details: { orderId: request.orderId, currentStatus: order.status }
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '批量确认请求不能为空且必须是对象',
+          details: { request }
         }
       };
     }
 
-    if (order.status === SharingStatus.CANCELLED) {
+    let orderIdsToConfirm: string[] = [];
+
+    if (request.orderIds && Array.isArray(request.orderIds)) {
+      if (request.orderIds.length === 0) {
+        return {
+          success: false,
+          error: {
+            code: ErrorCode.INVALID_PARAMETER,
+            message: '订单ID列表不能为空',
+            details: { orderIds: request.orderIds }
+          }
+        };
+      }
+      orderIdsToConfirm = [...request.orderIds];
+    } else if (request.batchId && typeof request.batchId === 'string' && request.batchId.trim() !== '') {
+      const orders = this.getOrdersByBatch(request.batchId);
+      if (orders.length === 0) {
+        return {
+          success: false,
+          error: {
+            code: ErrorCode.BATCH_NOT_FOUND,
+            message: `批次 ${request.batchId} 不存在或无订单`,
+            details: { batchId: request.batchId }
+          }
+        };
+      }
+      orderIdsToConfirm = orders.map(o => o.orderId);
+    } else {
       return {
         success: false,
         error: {
-          code: ErrorCode.INVALID_STATUS,
-          message: `订单 ${request.orderId} 已取消，无法确认`,
-          details: { orderId: request.orderId, currentStatus: order.status }
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '必须指定 orderIds 或 batchId',
+          details: { request }
         }
       };
     }
 
-    if (!order.previewResult) {
-      const previewResult = this.previewSharing(request.orderId);
-      if (!previewResult.success || !previewResult.result) {
-        return { success: false, error: previewResult.error };
+    const items: BatchConfirmItemResult[] = [];
+    const groupedResults: Record<BatchConfirmCategory, BatchConfirmItemResult[]> = {
+      [BatchConfirmCategory.SUCCESS]: [],
+      [BatchConfirmCategory.DUPLICATE]: [],
+      [BatchConfirmCategory.CANCELLED]: [],
+      [BatchConfirmCategory.FAILED]: [],
+      [BatchConfirmCategory.NOT_FOUND]: []
+    };
+
+    let successCount = 0;
+    let failedCount = 0;
+
+    for (const orderId of orderIdsToConfirm) {
+      const order = this.orders.get(orderId);
+      
+      if (!order) {
+        const item: BatchConfirmItemResult = {
+          orderId,
+          success: false,
+          finalStatus: SharingStatus.CANCELLED,
+          category: BatchConfirmCategory.NOT_FOUND,
+          errorMessage: `订单 ${orderId} 不存在`
+        };
+        items.push(item);
+        groupedResults[BatchConfirmCategory.NOT_FOUND].push(item);
+        failedCount++;
+        continue;
+      }
+
+      const result = this.doConfirm(order, request.operator, request.confirmRemark);
+      items.push(result);
+      groupedResults[result.category].push(result);
+
+      if (result.success) {
+        successCount++;
+      } else {
+        failedCount++;
       }
     }
 
-    order.status = SharingStatus.CONFIRMED;
-    order.confirmedAt = new Date();
-    if (request.confirmRemark) {
-      order.remarks = order.remarks
-        ? `${order.remarks}; ${request.confirmRemark}`
-        : request.confirmRemark;
-    }
+    const batchResult: BatchConfirmResult = {
+      batchId: request.batchId,
+      totalCount: orderIdsToConfirm.length,
+      successCount,
+      failedCount,
+      items,
+      groupedResults,
+      operator: request.operator,
+      completedAt: new Date()
+    };
 
-    return { success: true, order };
+    return { success: true, result: deepClone(batchResult) };
   }
 
   cancelSharing(
     request: CancelRequest
   ): { success: boolean; order?: SharingOrder; error?: SharingError } {
+    if (!request || typeof request !== 'object') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '取消请求不能为空且必须是对象',
+          details: { request }
+        }
+      };
+    }
+
+    if (!request.orderId || typeof request.orderId !== 'string' || request.orderId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '订单ID不能为空且必须是字符串',
+          details: { orderId: request.orderId, type: typeof request.orderId }
+        }
+      };
+    }
+
+    if (!request.cancelReason || typeof request.cancelReason !== 'string' || request.cancelReason.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '取消原因不能为空且必须是字符串',
+          details: { cancelReason: request.cancelReason, type: typeof request.cancelReason }
+        }
+      };
+    }
+
     const order = this.orders.get(request.orderId);
     if (!order) {
       return {
@@ -207,12 +480,23 @@ export class OrderManager {
       ? `${order.remarks}; 取消原因: ${request.cancelReason}`
       : `取消原因: ${request.cancelReason}`;
 
-    return { success: true, order };
+    return { success: true, order: deepClone(order) };
   }
 
   recalculateSharing(
     orderId: string
   ): { success: boolean; result?: SharingPreviewResult; error?: SharingError } {
+    if (!orderId || typeof orderId !== 'string' || orderId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '订单ID不能为空且必须是字符串',
+          details: { orderId, type: typeof orderId }
+        }
+      };
+    }
+
     const order = this.orders.get(orderId);
     if (!order) {
       return {
@@ -250,13 +534,24 @@ export class OrderManager {
       return { success: false, error };
     }
 
-    order.previewResult = result;
+    order.previewResult = deepClone(result!);
     order.status = SharingStatus.RECALCULATED;
 
-    return { success: true, result };
+    return { success: true, result: deepClone(result!) };
   }
 
   markAsSettled(orderId: string): { success: boolean; order?: SharingOrder; error?: SharingError } {
+    if (!orderId || typeof orderId !== 'string' || orderId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '订单ID不能为空且必须是字符串',
+          details: { orderId, type: typeof orderId }
+        }
+      };
+    }
+
     const order = this.orders.get(orderId);
     if (!order) {
       return {
@@ -274,7 +569,7 @@ export class OrderManager {
         success: false,
         error: {
           code: ErrorCode.INVALID_STATUS,
-          message: `只有已确认的订单才能标记为已结算`,
+          message: `只有已确认的订单才能标记为已结算，当前状态: ${order.status}`,
           details: { orderId, currentStatus: order.status }
         }
       };
@@ -283,14 +578,26 @@ export class OrderManager {
     order.status = SharingStatus.SETTLED;
     order.settledAt = new Date();
 
-    return { success: true, order };
+    return { success: true, order: deepClone(order) };
   }
 
   getOrder(orderId: string): SharingOrder | undefined {
-    return this.orders.get(orderId);
+    const order = this.orders.get(orderId);
+    return order ? deepClone(order) : undefined;
   }
 
   getOrderStatus(orderId: string): { success: boolean; status?: SharingStatus; error?: SharingError } {
+    if (!orderId || typeof orderId !== 'string' || orderId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '订单ID不能为空且必须是字符串',
+          details: { orderId, type: typeof orderId }
+        }
+      };
+    }
+
     const order = this.orders.get(orderId);
     if (!order) {
       return {
@@ -307,23 +614,47 @@ export class OrderManager {
   }
 
   getOrdersByStatus(status: SharingStatus): SharingOrder[] {
-    return Array.from(this.orders.values()).filter((o) => o.status === status);
+    return Array.from(this.orders.values())
+      .filter((o) => o.status === status)
+      .map(o => deepClone(o));
   }
 
   getOrdersByBatch(batchId: string): SharingOrder[] {
-    return Array.from(this.orders.values()).filter((o) => o.batchId === batchId);
+    return Array.from(this.orders.values())
+      .filter((o) => o.batchId === batchId)
+      .map(o => deepClone(o));
   }
 
   getAllOrders(): SharingOrder[] {
-    return Array.from(this.orders.values());
+    return Array.from(this.orders.values()).map(o => deepClone(o));
   }
 
   updateOrderParticipantConfigs(
     orderId: string,
-    participantConfigs: typeof this.calculator extends SharingCalculator
-      ? Parameters<typeof this.calculator['validateParticipantConfigs']>[0]
-      : never
+    participantConfigs: ParticipantConfig[]
   ): { success: boolean; order?: SharingOrder; error?: SharingError } {
+    if (!orderId || typeof orderId !== 'string' || orderId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '订单ID不能为空且必须是字符串',
+          details: { orderId, type: typeof orderId }
+        }
+      };
+    }
+
+    if (!participantConfigs || !Array.isArray(participantConfigs)) {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '参与方配置必须是非空数组',
+          details: { participantConfigs, type: typeof participantConfigs }
+        }
+      };
+    }
+
     const order = this.orders.get(orderId);
     if (!order) {
       return {
@@ -341,7 +672,7 @@ export class OrderManager {
         success: false,
         error: {
           code: ErrorCode.INVALID_STATUS,
-          message: `已确认或已结算的订单无法修改参与方配置`,
+          message: `已确认或已结算的订单无法修改参与方配置，当前状态: ${order.status}`,
           details: { orderId, currentStatus: order.status }
         }
       };
@@ -355,10 +686,10 @@ export class OrderManager {
       return { success: false, error: configError };
     }
 
-    order.participantConfigs = participantConfigs;
+    order.participantConfigs = deepClone(participantConfigs);
     order.previewResult = undefined;
     order.status = SharingStatus.PENDING;
 
-    return { success: true, order };
+    return { success: true, order: deepClone(order) };
   }
 }

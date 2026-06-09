@@ -178,3 +178,106 @@ export interface ReconciliationSummary {
   statusSummary: Record<SharingStatus, number>;
   generatedAt: Date;
 }
+
+export interface BatchConfirmRequest {
+  orderIds?: string[];
+  batchId?: string;
+  operator?: string;
+  confirmRemark?: string;
+}
+
+export enum BatchConfirmCategory {
+  SUCCESS = 'SUCCESS',
+  DUPLICATE = 'DUPLICATE',
+  CANCELLED = 'CANCELLED',
+  FAILED = 'FAILED',
+  NOT_FOUND = 'NOT_FOUND'
+}
+
+export interface BatchConfirmItemResult {
+  orderId: string;
+  success: boolean;
+  finalStatus: SharingStatus;
+  category: BatchConfirmCategory;
+  errorMessage?: string;
+  error?: SharingError;
+  confirmedAt?: Date;
+}
+
+export interface BatchConfirmResult {
+  batchId?: string;
+  totalCount: number;
+  successCount: number;
+  failedCount: number;
+  items: BatchConfirmItemResult[];
+  groupedResults: Record<BatchConfirmCategory, BatchConfirmItemResult[]>;
+  operator?: string;
+  completedAt: Date;
+}
+
+export enum ReconciliationGroupBy {
+  PARTICIPANT = 'PARTICIPANT',
+  ROLE = 'ROLE',
+  SETTLEMENT_CYCLE = 'SETTLEMENT_CYCLE',
+  BATCH = 'BATCH',
+  STATUS = 'STATUS'
+}
+
+export interface ReconciliationGroupKey {
+  participantId?: string;
+  participantName?: string;
+  role?: ParticipantRole;
+  settlementCycle?: string;
+  batchId?: string;
+  status?: SharingStatus;
+}
+
+export interface ReconciliationGroupItem {
+  groupKey: ReconciliationGroupKey;
+  groupName: string;
+  orderCount: number;
+  totalAmount: number;
+  totalChannelFee: number;
+  totalServiceFee: number;
+  totalDistributable: number;
+  totalPreTax: number;
+  totalTax: number;
+  totalAfterTax: number;
+  totalDeduction: number;
+  orders: {
+    orderId: string;
+    orderAmount: number;
+    preTaxAmount: number;
+    taxAmount: number;
+    afterTaxAmount: number;
+    status: SharingStatus;
+    productName: string;
+  }[];
+}
+
+export interface DetailedReconciliation {
+  summary: ReconciliationSummary;
+  groupBy: ReconciliationGroupBy;
+  groups: ReconciliationGroupItem[];
+  financialSummaryText: string;
+  verification: {
+    amountMatches: boolean;
+    taxMatches: boolean;
+    details: string[];
+  };
+}
+
+export interface FinancialSummary {
+  title: string;
+  period: string;
+  lines: {
+    label: string;
+    amount: number;
+    indent?: number;
+  }[];
+  totalLine: {
+    label: string;
+    amount: number;
+  };
+  footer?: string[];
+}

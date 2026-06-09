@@ -7,6 +7,7 @@ import {
   ErrorCode,
   DeductionItem
 } from '../types';
+import { validateAmount, validateRatio, validateNumber, deepClone } from '../utils';
 
 export class SharingCalculator {
   private roundTo(value: number, decimals: number = 2): number {
@@ -18,34 +19,24 @@ export class SharingCalculator {
     channelFee: number,
     serviceFee: number
   ): SharingError | null {
-    if (totalAmount <= 0) {
+    const totalAmountError = validateAmount(totalAmount, '产品金额', true);
+    if (totalAmountError) return totalAmountError;
+
+    const channelFeeError = validateAmount(channelFee, '渠道费', false);
+    if (channelFeeError) return channelFeeError;
+
+    const serviceFeeError = validateAmount(serviceFee, '服务费', false);
+    if (serviceFeeError) return serviceFeeError;
+
+    const totalDeduction = channelFee + serviceFee;
+    if (totalDeduction > totalAmount) {
       return {
         code: ErrorCode.INVALID_AMOUNT,
-        message: '产品金额必须大于0',
-        details: { totalAmount }
+        message: `渠道费(${channelFee.toFixed(2)})与服务费(${serviceFee.toFixed(2)})之和(${totalDeduction.toFixed(2)})不能超过产品金额(${totalAmount.toFixed(2)})`,
+        details: { totalAmount, channelFee, serviceFee, totalDeduction }
       };
     }
-    if (channelFee < 0) {
-      return {
-        code: ErrorCode.NEGATIVE_AMOUNT,
-        message: '渠道费不能为负数',
-        details: { channelFee }
-      };
-    }
-    if (serviceFee < 0) {
-      return {
-        code: ErrorCode.NEGATIVE_AMOUNT,
-        message: '服务费不能为负数',
-        details: { serviceFee }
-      };
-    }
-    if (channelFee + serviceFee > totalAmount) {
-      return {
-        code: ErrorCode.INVALID_AMOUNT,
-        message: '渠道费与服务费之和不能超过产品金额',
-        details: { totalAmount, channelFee, serviceFee, sum: channelFee + serviceFee }
-      };
-    }
+
     return null;
   }
 
@@ -56,41 +47,76 @@ export class SharingCalculator {
     if (!configs || configs.length === 0) {
       return {
         code: ErrorCode.INVALID_PARAMETER,
-        message: '参与方配置不能为空',
+        message: '参与方配置不能为空，请至少配置一个参与方',
         details: { configCount: configs?.length || 0 }
       };
     }
 
-    for (const config of configs) {
+    for (let i = 0; i < configs.length; i++) {
+      const config = configs[i];
+      const participantName = participants.get(config.participantId)?.name || config.participantId;
+
       if (!participants.has(config.participantId)) {
         return {
           code: ErrorCode.PARTICIPANT_NOT_FOUND,
-          message: `参与方 ${config.participantId} 未注册`,
-          details: { participantId: config.participantId }
+          message: `第${i + 1}个参与方「${participantName}」未注册，请先添加参与方配置`,
+          details: { participantId: config.participantId, index: i }
         };
       }
-      if (config.ratio < 0) {
+
+      if (!config.participantId || config.participantId.trim() === '') {
         return {
-          code: ErrorCode.INVALID_RATIO,
-          message: `参与方 ${config.participantId} 的比例不能为负数`,
-          details: { participantId: config.participantId, ratio: config.ratio }
+          code: ErrorCode.INVALID_PARAMETER,
+          message: `第${i + 1}个参与方ID不能为空`,
+          details: { index: i }
         };
       }
-      if (config.ratio > 100) {
-        return {
-          code: ErrorCode.INVALID_RATIO,
-          message: `参与方 ${config.participantId} 的比例不能超过100%`,
-          details: { participantId: config.participantId, ratio: config.ratio }
-        };
+
+      const ratioError = validateRatio(config.ratio, `参与方「${participantName}」的比例`);
+      if (ratioError) return ratioError;
+
+      if (config.fixedAmount !== undefined && config.fixedAmount !== null) {
+        const fixedAmountError = validateAmount(config.fixedAmount, `参与方「${participantName}」的固定扣减金额`, false);
+        if (fixedAmountError) return fixedAmountError;
       }
+
+      if (config.priority !== undefined && config.priority !== null) {
+        const priorityError = validateNumber(config.priority, {
+          fieldName: `参与方「${participantName}」的优先级`,
+          min: 0,
+          maxDecimals: 0
+        });
+        if (priorityError) return priorityError;
+      }
+    }
+
+    const participantIds = configs.map(c => c.participantId);
+    const duplicateIds = participantIds.filter((id, index) => participantIds.indexOf(id) !== index);
+    if (duplicateIds.length > 0) {
+      const id = duplicateIds[0];
+      const name = participants.get(id)?.name || id;
+      return {
+        code: ErrorCode.INVALID_PARAMETER,
+        message: `参与方配置存在重复:「${name}」(${id})，每个参与方只能配置一次`,
+        details: { duplicateIds }
+      };
     }
 
     const totalRatio = configs.reduce((sum, c) => sum + c.ratio, 0);
     if (Math.abs(totalRatio - 100) > 0.0001) {
       return {
         code: ErrorCode.RATIO_NOT_100,
-        message: `所有参与方比例之和必须等于100%，当前为 ${totalRatio.toFixed(2)}%`,
-        details: { totalRatio, expected: 100 }
+        message: `所有参与方比例之和必须等于100%，当前合计为 ${totalRatio.toFixed(4)}%，差额 ${(100 - totalRatio).toFixed(4)}%`,
+        details: {
+          totalRatio,
+          expected: 100,
+          diff: 100 - totalRatio,
+          breakdown: configs.map(c => ({
+            participantId: c.participantId,
+            name: participants.get(c.participantId)?.name,
+            ratio: c.ratio
+          }))
+        }
       };
     }
 
@@ -125,6 +151,26 @@ export class SharingCalculator {
     participants: Map<string, Participant>,
     settlementCycle: string
   ): { result?: SharingPreviewResult; error?: SharingError } {
+    if (!orderId || orderId.trim() === '') {
+      return {
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '订单ID不能为空',
+          details: { orderId }
+        }
+      };
+    }
+
+    if (!settlementCycle || settlementCycle.trim() === '') {
+      return {
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '结算周期不能为空',
+          details: { settlementCycle }
+        }
+      };
+    }
+
     const amountError = this.validateAmounts(totalAmount, channelFee, serviceFee);
     if (amountError) {
       return { error: amountError };
@@ -229,7 +275,7 @@ export class SharingCalculator {
         warnings
       };
 
-      return { result };
+      return { result: deepClone(result) };
     } catch (err) {
       return {
         error: {
