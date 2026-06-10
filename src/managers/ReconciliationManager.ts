@@ -16,7 +16,11 @@ import {
   CsvExportType,
   ParticipantRole,
   SettlementOrder,
-  SettlementStatus
+  SettlementStatus,
+  AmountLinkExportResult,
+  AmountLinkItem,
+  AmountLinkSummary,
+  PaymentStatus
 } from '../types';
 import { OrderManager } from './OrderManager';
 import { ParticipantManager } from './ParticipantManager';
@@ -1164,5 +1168,294 @@ export class ReconciliationManager {
         generatedAt: new Date()
       }
     };
+  }
+
+  exportAmountLink(
+    startDate: Date,
+    endDate: Date,
+    batchId?: string,
+    emptyMessage?: string
+  ): { success: boolean; result?: AmountLinkExportResult; error?: SharingError } {
+    const dateError = this.validateDateRange(startDate, endDate);
+    if (dateError) {
+      return { success: false, error: dateError };
+    }
+
+    const orders = this.orderManager
+      .getAllOrders()
+      .filter(o => o.createdAt >= startDate && o.createdAt <= endDate)
+      .filter(o => !batchId || o.batchId === batchId);
+
+    if (orders.length === 0) {
+      return {
+        success: true,
+        result: {
+          summary: {
+            totalOrders: 0,
+            totalOrderAmount: 0,
+            totalChannelFee: 0,
+            totalServiceFee: 0,
+            totalDistributable: 0,
+            totalPreTax: 0,
+            totalTax: 0,
+            totalAfterTax: 0,
+            totalSettled: 0,
+            totalUnsettled: 0,
+            totalPaid: 0,
+            totalUnpaid: 0,
+            verification: {
+              distributableMatches: true,
+              settlementMatches: true,
+              paymentMatches: true,
+              details: ['无订单数据']
+            }
+          },
+          items: [],
+          content: emptyMessage || '指定时间段内无金额链路数据，请检查查询条件',
+          generatedAt: new Date()
+        }
+      };
+    }
+
+    const items: AmountLinkItem[] = [];
+    const verificationDetails: string[] = [];
+
+    let totalOrderAmount = 0;
+    let totalChannelFee = 0;
+    let totalServiceFee = 0;
+    let totalDistributable = 0;
+    let totalPreTax = 0;
+    let totalTax = 0;
+    let totalAfterTax = 0;
+    let totalSettled = 0;
+    let totalUnsettled = 0;
+    let totalPaid = 0;
+    let totalUnpaid = 0;
+
+    const settlements = this.settlementManager.getAllSettlements();
+    const paymentPlans = this.settlementManager.getAllPaymentPlans();
+
+    for (const order of orders) {
+      totalOrderAmount = this.roundTo(totalOrderAmount + order.totalAmount);
+      totalChannelFee = this.roundTo(totalChannelFee + order.channelFee);
+      totalServiceFee = this.roundTo(totalServiceFee + order.serviceFee);
+      totalDistributable = this.roundTo(totalDistributable + order.distributableAmount);
+
+      const orderSettlement = settlements.find(s => s.orderItems.some(oi => oi.orderId === order.orderId));
+      const orderPaymentPlan = paymentPlans.find(p => p.settlementId === orderSettlement?.settlementId);
+
+      if (order.previewResult) {
+        for (const result of order.previewResult.participantResults) {
+          totalPreTax = this.roundTo(totalPreTax + result.preTaxAmount);
+          totalTax = this.roundTo(totalTax + result.taxAmount);
+          totalAfterTax = this.roundTo(totalAfterTax + result.afterTaxAmount);
+
+          let settlementId: string | undefined;
+          let settlementStatus: SettlementStatus | undefined;
+          let settledAmount: number | undefined;
+          let paymentPlanId: string | undefined;
+          let paymentStatus: PaymentStatus | undefined;
+          let paidAmount: number | undefined;
+          let unpaidAmount: number | undefined;
+          let paymentNo: string | undefined;
+          let paymentTime: Date | undefined;
+
+          if (orderSettlement) {
+            settlementId = orderSettlement.settlementId;
+            settlementStatus = orderSettlement.status;
+            const participantItem = orderSettlement.participantItems.find(p => p.participantId === result.participantId);
+            if (participantItem && order.status === SharingStatus.SETTLED) {
+              settledAmount = this.roundTo(participantItem.finalAmount / participantItem.orderCount);
+              totalSettled = this.roundTo(totalSettled + settledAmount);
+            } else {
+              totalUnsettled = this.roundTo(totalUnsettled + result.finalAmount);
+            }
+          } else {
+            totalUnsettled = this.roundTo(totalUnsettled + result.finalAmount);
+          }
+
+          if (orderPaymentPlan) {
+            paymentPlanId = orderPaymentPlan.planId;
+            const paymentItem = orderPaymentPlan.items.find(i => i.participantId === result.participantId);
+            if (paymentItem) {
+              paymentStatus = paymentItem.paymentStatus;
+              paidAmount = this.roundTo(paymentItem.paidAmount / paymentItem.orderCount);
+              unpaidAmount = this.roundTo(paymentItem.unpaidAmount / paymentItem.orderCount);
+              paymentNo = paymentItem.paymentNo;
+              paymentTime = paymentItem.paymentTime;
+              totalPaid = this.roundTo(totalPaid + paidAmount);
+              totalUnpaid = this.roundTo(totalUnpaid + unpaidAmount);
+            }
+          }
+
+          items.push({
+            orderId: order.orderId,
+            productName: order.productName,
+            orderAmount: this.roundTo(order.totalAmount),
+            channelFee: this.roundTo(order.channelFee),
+            serviceFee: this.roundTo(order.serviceFee),
+            distributableAmount: this.roundTo(order.distributableAmount),
+            participantId: result.participantId,
+            participantName: result.participantName,
+            preTaxAmount: this.roundTo(result.preTaxAmount),
+            taxAmount: this.roundTo(result.taxAmount),
+            afterTaxAmount: this.roundTo(result.afterTaxAmount),
+            settlementId,
+            settlementStatus,
+            settledAmount,
+            paymentPlanId,
+            paymentStatus,
+            paidAmount,
+            unpaidAmount,
+            paymentNo,
+            paymentTime
+          });
+        }
+      }
+    }
+
+    const distributableMatches = Math.abs(totalDistributable - (totalPreTax)) < 0.01;
+    if (distributableMatches) {
+      verificationDetails.push('分账可分配金额与参与方税前金额合计一致');
+    } else {
+      verificationDetails.push(`分账可分配金额(${totalDistributable.toFixed(2)})与参与方税前金额合计(${totalPreTax.toFixed(2)})差异 ${(totalDistributable - totalPreTax).toFixed(2)}`);
+    }
+
+    const settlementMatches = Math.abs((totalSettled + totalUnsettled) - totalAfterTax) < 0.01;
+    if (settlementMatches) {
+      verificationDetails.push('参与方税后金额与结算金额合计一致');
+    } else {
+      verificationDetails.push(`参与方税后金额(${totalAfterTax.toFixed(2)})与结算金额合计(${(totalSettled + totalUnsettled).toFixed(2)})差异 ${(totalAfterTax - totalSettled - totalUnsettled).toFixed(2)}`);
+    }
+
+    const paymentMatches = Math.abs((totalPaid + totalUnpaid) - totalSettled) < 0.01;
+    if (paymentMatches) {
+      verificationDetails.push('结算金额与付款金额合计一致');
+    } else {
+      verificationDetails.push(`结算金额(${totalSettled.toFixed(2)})与付款金额合计(${(totalPaid + totalUnpaid).toFixed(2)})差异 ${(totalSettled - totalPaid - totalUnpaid).toFixed(2)}`);
+    }
+
+    const summary: AmountLinkSummary = {
+      totalOrders: orders.length,
+      totalOrderAmount,
+      totalChannelFee,
+      totalServiceFee,
+      totalDistributable,
+      totalPreTax,
+      totalTax,
+      totalAfterTax,
+      totalSettled,
+      totalUnsettled,
+      totalPaid,
+      totalUnpaid,
+      verification: {
+        distributableMatches,
+        settlementMatches,
+        paymentMatches,
+        details: verificationDetails
+      }
+    };
+
+    const content = this.generateAmountLinkText(summary, items);
+
+    return {
+      success: true,
+      result: {
+        summary,
+        items: deepClone(items),
+        content,
+        generatedAt: new Date()
+      }
+    };
+  }
+
+  private generateAmountLinkText(summary: AmountLinkSummary, items: AmountLinkItem[]): string {
+    const lines: string[] = [];
+    const width = 80;
+
+    lines.push('='.repeat(width));
+    lines.push('数据要素收益分账 - 金额链路对账');
+    lines.push('='.repeat(width));
+    lines.push('');
+    lines.push(`生成时间: ${new Date().toLocaleString()}`);
+    lines.push(`订单总数: ${summary.totalOrders} 笔`);
+    lines.push('');
+
+    lines.push('-'.repeat(width));
+    lines.push('一、金额汇总');
+    lines.push('-'.repeat(width));
+    lines.push(generateSummaryLine('产品金额合计', summary.totalOrderAmount, width));
+    lines.push(generateSummaryLine('减：渠道费合计', summary.totalChannelFee, width));
+    lines.push(generateSummaryLine('减：服务费合计', summary.totalServiceFee, width));
+    lines.push(generateSummaryLine('可分配金额合计', summary.totalDistributable, width));
+    lines.push(generateSummaryLine('参与方税前金额合计', summary.totalPreTax, width));
+    lines.push(generateSummaryLine('减：税额合计', summary.totalTax, width));
+    lines.push(generateSummaryLine('参与方税后金额合计', summary.totalAfterTax, width));
+    lines.push('');
+    lines.push(generateSummaryLine('已结算金额', summary.totalSettled, width));
+    lines.push(generateSummaryLine('待结算金额', summary.totalUnsettled, width));
+    lines.push('');
+    lines.push(generateSummaryLine('已付款金额', summary.totalPaid, width));
+    lines.push(generateSummaryLine('待付款金额', summary.totalUnpaid, width));
+    lines.push('');
+
+    lines.push('-'.repeat(width));
+    lines.push('二、金额一致性校验');
+    lines.push('-'.repeat(width));
+    for (const detail of summary.verification.details) {
+      const status = detail.includes('一致') ? '✅' : '⚠️';
+      lines.push(`${status} ${detail}`);
+    }
+    lines.push('');
+
+    lines.push('-'.repeat(width));
+    lines.push('三、明细列表');
+    lines.push('-'.repeat(width));
+    lines.push('');
+
+    for (const item of items) {
+      lines.push(`订单: ${item.orderId} - ${item.productName}`);
+      lines.push(`  参与方: ${item.participantName} (${item.participantId})`);
+      lines.push('  ' + '-'.repeat(width - 2));
+      lines.push(generateSummaryLine('    订单金额', item.orderAmount, width - 4));
+      lines.push(generateSummaryLine('    渠道费', item.channelFee, width - 4));
+      lines.push(generateSummaryLine('    服务费', item.serviceFee, width - 4));
+      lines.push(generateSummaryLine('    可分配金额', item.distributableAmount, width - 4));
+      lines.push('  ' + '-'.repeat(width - 2));
+      lines.push(generateSummaryLine('    税前金额', item.preTaxAmount, width - 4));
+      lines.push(generateSummaryLine('    税额', item.taxAmount, width - 4));
+      lines.push(generateSummaryLine('    税后金额', item.afterTaxAmount, width - 4));
+      lines.push('  ' + '-'.repeat(width - 2));
+      lines.push(`    结算状态: ${item.settlementStatus || '未结算'}`);
+      if (item.settlementId) {
+        lines.push(`    结算单ID: ${item.settlementId}`);
+      }
+      if (item.settledAmount !== undefined) {
+        lines.push(generateSummaryLine('    已结算金额', item.settledAmount, width - 4));
+      }
+      if (item.paymentPlanId) {
+        lines.push(`    付款计划ID: ${item.paymentPlanId}`);
+        lines.push(`    付款状态: ${item.paymentStatus || PaymentStatus.PENDING}`);
+        if (item.paidAmount !== undefined) {
+          lines.push(generateSummaryLine('    已付款金额', item.paidAmount, width - 4));
+        }
+        if (item.unpaidAmount !== undefined) {
+          lines.push(generateSummaryLine('    待付款金额', item.unpaidAmount, width - 4));
+        }
+        if (item.paymentNo) {
+          lines.push(`    付款单号: ${item.paymentNo}`);
+        }
+        if (item.paymentTime) {
+          lines.push(`    付款时间: ${item.paymentTime.toLocaleString()}`);
+        }
+      }
+      lines.push('');
+    }
+
+    lines.push('='.repeat(width));
+    lines.push('金额链路对账完成');
+    lines.push('='.repeat(width));
+
+    return lines.join('\n');
   }
 }

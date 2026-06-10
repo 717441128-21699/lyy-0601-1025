@@ -1,4 +1,4 @@
-import { RevenueSharingSDK, ParticipantRole, SharingStatus, ErrorCode, ReconciliationGroupBy, BatchConfirmCategory, CsvExportType, SettlementStatus, SettlementEntryType } from '../src';
+import { RevenueSharingSDK, ParticipantRole, SharingStatus, ErrorCode, ReconciliationGroupBy, BatchConfirmCategory, CsvExportType, SettlementStatus, SettlementEntryType, PaymentStatus } from '../src';
 
 const sdk = new RevenueSharingSDK();
 
@@ -742,7 +742,7 @@ console.log('--- 25. 结算单生成测试 ---');
     remarks: '月度正常结算'
   });
 
-  if (generateResult.success && generateResult.data) {
+  if (generateResult.success && generateResult.data && generateResult.data.settlement) {
     const { settlement, isIdempotent } = generateResult.data;
     console.log(`  25.1 首次生成结算单:`);
     console.log(`    结算单ID: ${settlement.settlementId}`);
@@ -766,7 +766,7 @@ console.log('--- 25. 结算单生成测试 ---');
       operator: 'finance_001'
     });
 
-    if (generateResult2.success && generateResult2.data) {
+    if (generateResult2.success && generateResult2.data && generateResult2.data.settlement) {
       console.log(`  25.2 重复生成同一范围（幂等）:`);
       console.log(`    幂等标记: ${generateResult2.data.isIdempotent}`);
       console.log(`    结算单ID一致: ${generateResult2.data.settlement.settlementId === settlement.settlementId}`);
@@ -1048,6 +1048,482 @@ console.log('--- 31. 批次财务摘要范围测试 ---');
 }
 console.log();
 
+console.log('--- 32. 参与方入账明细查询测试 ---');
+{
+  console.log(`  32.1 按参与方查询入账明细 (P001):`);
+  const details = sdk.getParticipantSettlementDetails({
+    participantId: 'P001',
+    includeReversed: true
+  });
+
+  if (details.success && details.data) {
+    console.log(`    明细条数: ${details.data.length}`);
+    for (const d of details.data) {
+      console.log(`    结算单: ${d.settlementId}, 状态: ${d.settlementStatus}`);
+      console.log(`      参与方: ${d.participantName} (${d.role})`);
+      console.log(`      订单数: ${d.orderCount}, 订单: ${d.orderIds.join(', ')}`);
+      console.log(`      税前金额: ¥${d.preTaxAmount.toFixed(2)}`);
+      console.log(`      税额: ¥${d.taxAmount.toFixed(2)}`);
+      console.log(`      税后金额: ¥${d.afterTaxAmount.toFixed(2)}`);
+      console.log(`      扣减: ¥${d.totalDeduction.toFixed(2)}`);
+      console.log(`      最终应付: ¥${d.finalAmount.toFixed(2)}`);
+      if (d.isReversed) {
+        console.log(`      ⚠️  已冲销: ${d.reversedBy} at ${d.reversedAt?.toLocaleString()}`);
+      }
+      if (d.settlementTime) {
+        console.log(`      结算时间: ${d.settlementTime.toLocaleString()}`);
+      }
+    }
+
+    if (details.data.length > 0) {
+      const first = details.data[0];
+      console.log(`  32.2 按参与方+订单号查询 (P001 + ORD202401001):`);
+      const detailsByOrder = sdk.getParticipantSettlementDetails({
+        participantId: 'P001',
+        orderId: 'ORD202401001'
+      });
+
+      if (detailsByOrder.success && detailsByOrder.data && detailsByOrder.data.length > 0) {
+        const d = detailsByOrder.data[0];
+        console.log(`    订单: ${d.orderIds[0]}`);
+        console.log(`    税前: ¥${d.preTaxAmount.toFixed(2)}, 税额: ¥${d.taxAmount.toFixed(2)}, 税后: ¥${d.afterTaxAmount.toFixed(2)}`);
+
+        const settlement = sdk.getSettlement(d.settlementId);
+        if (settlement.success && settlement.data) {
+          const participantItem = settlement.data.participantItems.find(p => p.participantId === 'P001');
+          const orderItem = settlement.data.orderItems.find(o => o.orderId === 'ORD202401001');
+          const pb = orderItem?.participantBreakdown.find(p => p.participantId === 'P001');
+
+          if (pb && participantItem) {
+            const preTaxMatch = Math.abs(d.preTaxAmount - pb.preTaxAmount) < 0.01;
+            const taxMatch = Math.abs(d.taxAmount - pb.taxAmount) < 0.01;
+            const afterTaxMatch = Math.abs(d.afterTaxAmount - pb.afterTaxAmount) < 0.01;
+
+            console.log(`  32.3 金额核对:`);
+            console.log(`    入账明细税前: ¥${d.preTaxAmount.toFixed(2)}, 结算单明细税前: ¥${pb.preTaxAmount.toFixed(2)} → ${preTaxMatch ? '✅ 一致' : '❌ 不一致'}`);
+            console.log(`    入账明细税额: ¥${d.taxAmount.toFixed(2)}, 结算单明细税额: ¥${pb.taxAmount.toFixed(2)} → ${taxMatch ? '✅ 一致' : '❌ 不一致'}`);
+            console.log(`    入账明细税后: ¥${d.afterTaxAmount.toFixed(2)}, 结算单明细税后: ¥${pb.afterTaxAmount.toFixed(2)} → ${afterTaxMatch ? '✅ 一致' : '❌ 不一致'}`);
+
+            if (preTaxMatch && taxMatch && afterTaxMatch) {
+              console.log(`    ✅ 参与方入账明细与结算单参与方明细金额完全对得上`);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+console.log();
+
+console.log('--- 33. 结算单重复生成保护测试 ---');
+{
+  console.log(`  33.1 首次生成结算单 (已存在的 BATCH202401):`);
+  const result1 = sdk.generateSettlement({
+    batchId: 'BATCH202401',
+    operator: 'test_user'
+  });
+
+  if (result1.success && result1.data) {
+    console.log(`    是否已有: ${result1.data.isExisting}`);
+    console.log(`    状态: ${result1.data.existingSettlementStatus}`);
+    console.log(`    消息: ${result1.data.message}`);
+
+    if (result1.data.isExisting && result1.data.existingSettlementStatus === SettlementStatus.CONFIRMED) {
+      console.log(`    ✅ 已确认的结算单未被覆盖，正确返回原有信息`);
+    }
+  }
+
+  console.log(`  33.2 生成新批次结算单 (BATCH_NEW):`);
+  const sdk2 = new RevenueSharingSDK();
+  sdk2.addParticipant({ id: 'P001', name: '数据提供方A', role: ParticipantRole.DATA_PROVIDER, taxRate: 6 });
+  sdk2.addParticipant({ id: 'P002', name: '平台方B', role: ParticipantRole.PLATFORM, taxRate: 6 });
+  sdk2.addParticipant({ id: 'P003', name: '渠道方C', role: ParticipantRole.CHANNEL, taxRate: 3 });
+
+  sdk2.registerOrder({
+    orderId: 'ORD_NEW_001',
+    batchId: 'BATCH_NEW',
+    productId: 'DATA001',
+    productName: '新批次数据集',
+    totalAmount: 10000,
+    channelFee: 500,
+    serviceFee: 300,
+    settlementCycle: 'T+7',
+    participantConfigs: [
+      { participantId: 'P001', ratio: 60 },
+      { participantId: 'P002', ratio: 25 },
+      { participantId: 'P003', ratio: 15 }
+    ]
+  });
+  sdk2.previewSharing('ORD_NEW_001');
+  sdk2.confirmSharing({ orderId: 'ORD_NEW_001' });
+
+  const result2 = sdk2.generateSettlement({
+    batchId: 'BATCH_NEW',
+    operator: 'test_user'
+  });
+
+  if (result2.success && result2.data) {
+    console.log(`    是否已有: ${result2.data.isExisting}`);
+    console.log(`    结算单ID: ${result2.data.settlement?.settlementId}`);
+    console.log(`    消息: ${result2.data.message}`);
+
+    const result3 = sdk2.generateSettlement({
+      batchId: 'BATCH_NEW',
+      operator: 'test_user2'
+    });
+
+    if (result3.success && result3.data) {
+      console.log(`  33.3 再次生成同一批次 (未确认):`);
+      console.log(`    是否已有: ${result3.data.isExisting}`);
+      console.log(`    结算单ID一致: ${result3.data.settlement?.settlementId === result2.data.settlement?.settlementId}`);
+      console.log(`    消息: ${result3.data.message}`);
+
+      if (result3.data.isExisting && result3.data.settlement?.settlementId === result2.data.settlement?.settlementId) {
+        console.log(`    ✅ 待结算单正确复用，未生成新结算单`);
+      }
+    }
+
+    sdk2.confirmSettlement({ settlementId: result2.data.settlement!.settlementId, operator: 'finance' });
+
+    const result4 = sdk2.generateSettlement({
+      batchId: 'BATCH_NEW',
+      operator: 'test_user3'
+    });
+
+    if (result4.success && result4.data) {
+      console.log(`  33.4 确认后再次生成:`);
+      console.log(`    是否已有: ${result4.data.isExisting}`);
+      console.log(`    状态: ${result4.data.existingSettlementStatus}`);
+      console.log(`    消息: ${result4.data.message}`);
+
+      if (result4.data.isExisting && result4.data.existingSettlementStatus === SettlementStatus.CONFIRMED) {
+        console.log(`    ✅ 已确认的结算单不会被覆盖，正确返回状态信息`);
+      }
+    }
+  }
+}
+console.log();
+
+console.log('--- 34. 付款计划和付款登记测试 ---');
+{
+  const sdk3 = new RevenueSharingSDK();
+  sdk3.addParticipant({ id: 'P001', name: '数据提供方A', role: ParticipantRole.DATA_PROVIDER, taxRate: 6 });
+  sdk3.addParticipant({ id: 'P002', name: '平台方B', role: ParticipantRole.PLATFORM, taxRate: 6 });
+  sdk3.addParticipant({ id: 'P003', name: '渠道方C', role: ParticipantRole.CHANNEL, taxRate: 3 });
+
+  sdk3.registerOrder({
+    orderId: 'ORD_PAY_001',
+    batchId: 'BATCH_PAY',
+    productId: 'DATA_PAY',
+    productName: '付款测试数据集',
+    totalAmount: 20000,
+    channelFee: 1000,
+    serviceFee: 600,
+    settlementCycle: 'T+7',
+    participantConfigs: [
+      { participantId: 'P001', ratio: 60 },
+      { participantId: 'P002', ratio: 25 },
+      { participantId: 'P003', ratio: 15 }
+    ]
+  });
+  sdk3.previewSharing('ORD_PAY_001');
+  sdk3.confirmSharing({ orderId: 'ORD_PAY_001' });
+
+  const genResult = sdk3.generateSettlement({
+    batchId: 'BATCH_PAY',
+    settlementId: 'SET_PAY_001',
+    operator: 'finance'
+  });
+
+  if (genResult.success && genResult.data && genResult.data.settlement) {
+    sdk3.confirmSettlement({ settlementId: 'SET_PAY_001', operator: 'finance_manager' });
+
+    console.log(`  34.1 生成付款计划:`);
+    const planResult = sdk3.generatePaymentPlan('SET_PAY_001', 'payment_clerk', '2024年1月付款计划');
+    if (planResult.success && planResult.data) {
+      console.log(`    付款计划ID: ${planResult.data.planId}`);
+      console.log(`    参与方数量: ${planResult.data.totalItems}`);
+      console.log(`    应付款合计: ¥${planResult.data.totalActualPayment.toFixed(2)}`);
+      console.log(`    已付款: ¥${planResult.data.totalPaid.toFixed(2)}`);
+      console.log(`    待付款: ¥${planResult.data.totalUnpaid.toFixed(2)}`);
+
+      for (const item of planResult.data.items) {
+        console.log(`    [${item.paymentStatus}] ${item.participantName}: 应付¥${item.finalAmount.toFixed(2)}, 已付¥${item.paidAmount.toFixed(2)}, 待付¥${item.unpaidAmount.toFixed(2)}`);
+      }
+
+      console.log(`  34.2 登记部分付款 (P001):`);
+      const p001Item = planResult.data.items.find(i => i.participantId === 'P001');
+      if (p001Item) {
+        const partialPayment = sdk3.registerPayment({
+          planId: planResult.data.planId,
+          participantId: 'P001',
+          paymentNo: 'PAY202401001',
+          paymentAmount: p001Item.unpaidAmount / 2,
+          operator: 'cashier',
+          remarks: '首期付款50%'
+        });
+
+        if (partialPayment.success && partialPayment.data) {
+          const updated = partialPayment.data.items.find(i => i.participantId === 'P001');
+          console.log(`    P001 已付: ¥${updated?.paidAmount.toFixed(2)}, 待付: ¥${updated?.unpaidAmount.toFixed(2)}, 状态: ${updated?.paymentStatus}`);
+          if (updated?.paymentStatus === PaymentStatus.PENDING && updated.unpaidAmount > 0) {
+            console.log(`    ✅ 部分付款后状态正确保持待付款`);
+          }
+        }
+      }
+
+      console.log(`  34.3 登记全部付款 (P002):`);
+      const p002Item = planResult.data.items.find(i => i.participantId === 'P002');
+      if (p002Item) {
+        const fullPayment = sdk3.registerPayment({
+          planId: planResult.data.planId,
+          participantId: 'P002',
+          paymentNo: 'PAY202401002',
+          paymentAmount: p002Item.unpaidAmount,
+          operator: 'cashier',
+          remarks: '全额付款'
+        });
+
+        if (fullPayment.success && fullPayment.data) {
+          const updated = fullPayment.data.items.find(i => i.participantId === 'P002');
+          console.log(`    P002 已付: ¥${updated?.paidAmount.toFixed(2)}, 待付: ¥${updated?.unpaidAmount.toFixed(2)}, 状态: ${updated?.paymentStatus}`);
+          if (updated?.paymentStatus === PaymentStatus.PAID && Math.abs(updated.unpaidAmount) < 0.01) {
+            console.log(`    ✅ 全部付款后状态正确变为已付款`);
+          }
+        }
+      }
+
+      console.log(`  34.4 标记付款失败 (P003):`);
+      const failedPayment = sdk3.markPaymentFailed({
+        planId: planResult.data.planId,
+        participantId: 'P003',
+        failReason: '银行账户信息错误，转账退回',
+        operator: 'cashier',
+        remarks: '需要核实账户信息后重新付款'
+      });
+
+      if (failedPayment.success && failedPayment.data) {
+        const updated = failedPayment.data.items.find(i => i.participantId === 'P003');
+        console.log(`    P003 状态: ${updated?.paymentStatus}, 失败原因: ${updated?.paymentFailReason}`);
+        if (updated?.paymentStatus === PaymentStatus.FAILED) {
+          console.log(`    ✅ 付款失败状态正确标记`);
+        }
+      }
+
+      console.log(`  34.5 查询参与方未付金额 (P001):`);
+      const unpaidResult = sdk3.getParticipantUnpaidAmount('P001');
+      if (unpaidResult.success && unpaidResult.data) {
+        console.log(`    P001 未付金额: ¥${unpaidResult.data.unpaidAmount.toFixed(2)}`);
+        console.log(`    未付明细: ${unpaidResult.data.items?.length} 笔`);
+        if (Math.abs(unpaidResult.data.unpaidAmount - p001Item!.finalAmount / 2) < 0.01) {
+          console.log(`    ✅ 未付金额正确`);
+        }
+      }
+
+      console.log(`  34.6 按状态查询付款计划 (已付款):`);
+      const paidPlans = sdk3.getPaymentPlansByStatus(PaymentStatus.PAID);
+      if (paidPlans.success && paidPlans.data) {
+        console.log(`    已付款计划数量: ${paidPlans.data.length}`);
+        if (paidPlans.data.length > 0) {
+          console.log(`    ✅ 按状态查询付款计划正确`);
+        }
+      }
+    }
+  }
+}
+console.log();
+
+console.log('--- 35. 结算单撤销后参与方流水冲销测试 ---');
+{
+  const sdk4 = new RevenueSharingSDK();
+  sdk4.addParticipant({ id: 'P001', name: '数据提供方A', role: ParticipantRole.DATA_PROVIDER, taxRate: 6 });
+  sdk4.addParticipant({ id: 'P002', name: '平台方B', role: ParticipantRole.PLATFORM, taxRate: 6 });
+
+  sdk4.registerOrder({
+    orderId: 'ORD_REVERSE_001',
+    batchId: 'BATCH_REVERSE',
+    productId: 'DATA_REV',
+    productName: '撤销测试数据集',
+    totalAmount: 15000,
+    channelFee: 750,
+    serviceFee: 450,
+    settlementCycle: 'T+7',
+    participantConfigs: [
+      { participantId: 'P001', ratio: 60 },
+      { participantId: 'P002', ratio: 40 }
+    ]
+  });
+  sdk4.previewSharing('ORD_REVERSE_001');
+  sdk4.confirmSharing({ orderId: 'ORD_REVERSE_001' });
+
+  sdk4.generateSettlement({
+    batchId: 'BATCH_REVERSE',
+    settlementId: 'SET_REV_001',
+    operator: 'finance'
+  });
+  sdk4.confirmSettlement({ settlementId: 'SET_REV_001', operator: 'finance_manager' });
+
+  console.log(`  35.1 撤销前查询 P001 入账明细:`);
+  const beforeDetails = sdk4.getParticipantSettlementDetails({
+    participantId: 'P001',
+    includeReversed: true
+  });
+
+  if (beforeDetails.success && beforeDetails.data) {
+    for (const d of beforeDetails.data) {
+      console.log(`    状态: ${d.settlementStatus}, 冲销: ${d.isReversed}, 金额: ¥${d.finalAmount.toFixed(2)}`);
+    }
+  }
+
+  console.log(`  35.2 撤销结算单:`);
+  const cancelResult = sdk4.cancelSettlement('SET_REV_001', 'audit_manager', '审计发现数据有误，撤销结算');
+  if (cancelResult.success && cancelResult.data) {
+    console.log(`    撤销成功，状态: ${cancelResult.data.status}`);
+
+    console.log(`  35.3 撤销后查询 P001 入账明细 (含已冲销):`);
+    const afterDetails = sdk4.getParticipantSettlementDetails({
+      participantId: 'P001',
+      includeReversed: true
+    });
+
+    if (afterDetails.success && afterDetails.data) {
+      for (const d of afterDetails.data) {
+        console.log(`    状态: ${d.settlementStatus}, 冲销: ${d.isReversed}, 金额: ¥${d.finalAmount.toFixed(2)}`);
+        if (d.isReversed) {
+          console.log(`      冲销人: ${d.reversedBy}, 冲销时间: ${d.reversedAt?.toLocaleString()}`);
+          if (d.reversedBy === 'audit_manager') {
+            console.log(`      ✅ 撤销后参与方流水正确标记为已冲销`);
+          }
+        }
+      }
+    }
+
+    console.log(`  35.4 撤销后查询 P001 入账明细 (不含已冲销):`);
+    const filteredDetails = sdk4.getParticipantSettlementDetails({
+      participantId: 'P001',
+      includeReversed: false
+    });
+
+    if (filteredDetails.success && filteredDetails.data) {
+      console.log(`    有效明细数量: ${filteredDetails.data.length}`);
+      if (filteredDetails.data.length === 0) {
+        console.log(`    ✅ 正确过滤掉已冲销的流水`);
+      }
+    }
+  }
+}
+console.log();
+
+console.log('--- 36. 金额链路对账导出测试 ---');
+{
+  const sdk5 = new RevenueSharingSDK();
+  sdk5.addParticipant({ id: 'P001', name: '数据提供方A', role: ParticipantRole.DATA_PROVIDER, taxRate: 6 });
+  sdk5.addParticipant({ id: 'P002', name: '平台方B', role: ParticipantRole.PLATFORM, taxRate: 6 });
+  sdk5.addParticipant({ id: 'P003', name: '渠道方C', role: ParticipantRole.CHANNEL, taxRate: 3 });
+
+  sdk5.registerOrder({
+    orderId: 'ORD_LINK_001',
+    batchId: 'BATCH_LINK',
+    productId: 'DATA_LINK',
+    productName: '链路测试数据集1',
+    totalAmount: 10000,
+    channelFee: 500,
+    serviceFee: 300,
+    settlementCycle: 'T+7',
+    participantConfigs: [
+      { participantId: 'P001', ratio: 60 },
+      { participantId: 'P002', ratio: 25 },
+      { participantId: 'P003', ratio: 15 }
+    ]
+  });
+  sdk5.previewSharing('ORD_LINK_001');
+  sdk5.confirmSharing({ orderId: 'ORD_LINK_001' });
+
+  sdk5.registerOrder({
+    orderId: 'ORD_LINK_002',
+    batchId: 'BATCH_LINK',
+    productId: 'DATA_LINK2',
+    productName: '链路测试数据集2',
+    totalAmount: 8000,
+    channelFee: 400,
+    serviceFee: 240,
+    settlementCycle: 'T+7',
+    participantConfigs: [
+      { participantId: 'P001', ratio: 60 },
+      { participantId: 'P002', ratio: 25 },
+      { participantId: 'P003', ratio: 15 }
+    ]
+  });
+  sdk5.previewSharing('ORD_LINK_002');
+  sdk5.confirmSharing({ orderId: 'ORD_LINK_002' });
+
+  sdk5.generateSettlement({
+    batchId: 'BATCH_LINK',
+    settlementId: 'SET_LINK_001',
+    operator: 'finance'
+  });
+  sdk5.confirmSettlement({ settlementId: 'SET_LINK_001', operator: 'finance_manager' });
+
+  const planResult = sdk5.generatePaymentPlan('SET_LINK_001', 'payment_clerk');
+  if (planResult.success && planResult.data) {
+    sdk5.registerPayment({
+      planId: planResult.data.planId,
+      participantId: 'P001',
+      paymentNo: 'PAY_LINK_001',
+      paymentAmount: planResult.data.items.find(i => i.participantId === 'P001')!.unpaidAmount,
+      operator: 'cashier'
+    });
+  }
+
+  console.log(`  36.1 导出金额链路对账:`);
+  const linkResult = sdk5.exportAmountLink(
+    new Date('2020-01-01'),
+    new Date()
+  );
+
+  if (linkResult.success && linkResult.data) {
+    console.log(`    订单数: ${linkResult.data.summary.totalOrders}`);
+    console.log(`    产品金额合计: ¥${linkResult.data.summary.totalOrderAmount.toFixed(2)}`);
+    console.log(`    可分配金额合计: ¥${linkResult.data.summary.totalDistributable.toFixed(2)}`);
+    console.log(`    参与方税前合计: ¥${linkResult.data.summary.totalPreTax.toFixed(2)}`);
+    console.log(`    参与方税后合计: ¥${linkResult.data.summary.totalAfterTax.toFixed(2)}`);
+    console.log(`    已结算金额: ¥${linkResult.data.summary.totalSettled.toFixed(2)}`);
+    console.log(`    待结算金额: ¥${linkResult.data.summary.totalUnsettled.toFixed(2)}`);
+    console.log(`    已付款金额: ¥${linkResult.data.summary.totalPaid.toFixed(2)}`);
+    console.log(`    待付款金额: ¥${linkResult.data.summary.totalUnpaid.toFixed(2)}`);
+    console.log(`    明细条数: ${linkResult.data.items.length}`);
+    console.log();
+    console.log(`    金额一致性校验:`);
+    for (const detail of linkResult.data.summary.verification.details) {
+      const status = detail.includes('一致') ? '✅' : '⚠️';
+      console.log(`    ${status} ${detail}`);
+    }
+    console.log();
+    console.log(`    前 500 字符文本:`);
+    console.log(`    ${linkResult.data.content.substring(0, 500).replace(/\n/g, '\n    ')}`);
+
+    if (linkResult.data.summary.verification.distributableMatches &&
+        linkResult.data.summary.verification.settlementMatches &&
+        linkResult.data.summary.verification.paymentMatches) {
+      console.log(`    ✅ 金额链路三方核对一致，分账→结算→付款金额链路完整可追溯`);
+    }
+
+    console.log(`  36.2 空数据导出测试:`);
+    const emptyResult = sdk5.exportAmountLink(
+      new Date('2030-01-01'),
+      new Date('2030-12-31')
+    );
+
+    if (emptyResult.success && emptyResult.data) {
+      console.log(`    返回内容: ${emptyResult.data.content}`);
+      if (emptyResult.data.content.includes('无金额链路数据')) {
+        console.log(`    ✅ 空数据正确返回业务展示说明`);
+      }
+    }
+  }
+}
+console.log();
+
 console.log('========== 示例执行完成 ==========');
 console.log('\n已验证的功能点:');
 console.log('✅ 严格数字校验 (NaN, Infinity, 精度, 空值)');
@@ -1068,4 +1544,12 @@ console.log('✅ 入账流水查询 (按订单号/参与方/批次号)');
 console.log('✅ 结算单维度导出 (CSV/文本，按已结算/待结算/已撤销分组)');
 console.log('✅ 重算操作人备注 (完整记录审计日志)');
 console.log('✅ 批次财务摘要范围 (仅计算当前批次扣减和税额)');
+console.log('✅ 参与方入账明细 (按参与方/订单号/批次号组合查询，金额税额扣减对得上)');
+console.log('✅ 结算单重复生成保护 (已确认/已撤销不覆盖，待结算复用)');
+console.log('✅ 付款计划管理 (待付款/已付款/付款失败状态流转)');
+console.log('✅ 付款登记 (支持部分付款和全额付款，自动更新状态)');
+console.log('✅ 付款失败标记 (记录失败原因)');
+console.log('✅ 参与方未付金额查询 (回查还有多少没付)');
+console.log('✅ 结算单撤销后参与方流水冲销 (标记reversedBy和reversedAt)');
+console.log('✅ 金额链路对账 (分账→结算→付款三方金额核对，可追溯)');
 

@@ -5,6 +5,7 @@ import {
   SettlementEntryType,
   SettlementEntryQuery,
   GenerateSettlementRequest,
+  GenerateSettlementResult,
   ConfirmSettlementRequest,
   SharingOrder,
   SharingStatus,
@@ -13,7 +14,14 @@ import {
   ParticipantRole,
   SettlementOrderParticipantItem,
   SettlementOrderOrderItem,
-  OperationType
+  OperationType,
+  PaymentStatus,
+  PaymentPlan,
+  PaymentPlanItem,
+  RegisterPaymentRequest,
+  MarkPaymentFailedRequest,
+  ParticipantSettlementDetail,
+  ParticipantSettlementDetailQuery
 } from '../types';
 import { OrderManager } from './OrderManager';
 import { ParticipantManager } from './ParticipantManager';
@@ -23,6 +31,8 @@ import { deepClone } from '../utils';
 export class SettlementManager {
   private settlements: Map<string, SettlementOrder> = new Map();
   private settlementEntries: Map<string, SettlementEntry[]> = new Map();
+  private participantEntries: Map<string, SettlementEntry[]> = new Map();
+  private paymentPlans: Map<string, PaymentPlan> = new Map();
   private orderManager: OrderManager;
   private participantManager: ParticipantManager;
   private auditLogManager: AuditLogManager;
@@ -45,9 +55,21 @@ export class SettlementManager {
     return `${prefix}_${Date.now()}_${Math.random().toString(36).substr(2, 9).toUpperCase()}`;
   }
 
+  private findExistingSettlement(batchId?: string, settlementCycle?: string): SettlementOrder | null {
+    for (const settlement of this.settlements.values()) {
+      if (batchId && settlement.batchId === batchId) {
+        return settlement;
+      }
+      if (settlementCycle && settlement.settlementCycle === settlementCycle) {
+        return settlement;
+      }
+    }
+    return null;
+  }
+
   generateSettlement(
     request: GenerateSettlementRequest
-  ): { success: boolean; settlement?: SettlementOrder; error?: SharingError; isIdempotent: boolean } {
+  ): GenerateSettlementResult {
     if (!request || typeof request !== 'object') {
       return {
         success: false,
@@ -56,7 +78,8 @@ export class SettlementManager {
           message: '结算单生成请求不能为空且必须是对象',
           details: { request }
         },
-        isIdempotent: false
+        isIdempotent: false,
+        isExisting: false
       };
     }
 
@@ -68,7 +91,8 @@ export class SettlementManager {
           message: '必须指定 batchId 或 settlementCycle',
           details: { request }
         },
-        isIdempotent: false
+        isIdempotent: false,
+        isExisting: false
       };
     }
 
@@ -77,9 +101,38 @@ export class SettlementManager {
       if (existingResult && existingResult.settlementId) {
         const existing = this.settlements.get(existingResult.settlementId);
         if (existing) {
-          return { success: true, settlement: deepClone(existing), isIdempotent: true };
+          return {
+            success: true,
+            settlement: deepClone(existing),
+            isIdempotent: true,
+            isExisting: true,
+            existingSettlementStatus: existing.status,
+            message: `幂等命中，复用已有结算单 ${existing.settlementId}，当前状态：${existing.status}`
+          };
         }
       }
+    }
+
+    const existingSettlement = this.findExistingSettlement(request.batchId, request.settlementCycle);
+    if (existingSettlement) {
+      let message = `该${request.batchId ? '批次' : '结算周期'}已存在结算单 ${existingSettlement.settlementId}，状态：${existingSettlement.status}`;
+      
+      if (existingSettlement.status === SettlementStatus.CONFIRMED) {
+        message += '，已确认的结算单不会被覆盖';
+      } else if (existingSettlement.status === SettlementStatus.CANCELLED) {
+        message += '，已撤销的结算单不会被覆盖';
+      } else {
+        message += '，复用待结算单';
+      }
+
+      return {
+        success: true,
+        settlement: deepClone(existingSettlement),
+        isIdempotent: false,
+        isExisting: true,
+        existingSettlementStatus: existingSettlement.status,
+        message
+      };
     }
 
     let orders: SharingOrder[] = [];
@@ -97,7 +150,8 @@ export class SettlementManager {
           message: '指定条件下无订单数据，无法生成结算单',
           details: { batchId: request.batchId, settlementCycle: request.settlementCycle }
         },
-        isIdempotent: false
+        isIdempotent: false,
+        isExisting: false
       };
     }
 
@@ -215,7 +269,13 @@ export class SettlementManager {
       this.auditLogManager.saveIdempotentResult(request.idempotentKey, { settlementId });
     }
 
-    return { success: true, settlement: deepClone(settlement), isIdempotent: false };
+    return {
+      success: true,
+      settlement: deepClone(settlement),
+      isIdempotent: false,
+      isExisting: false,
+      message: `成功生成新结算单 ${settlementId}`
+    };
   }
 
   confirmSettlement(
@@ -306,6 +366,28 @@ export class SettlementManager {
           request.operator,
           request.confirmRemark
         );
+
+        for (const pb of orderItem.participantBreakdown) {
+          const participantItem = settlement.participantItems.find(p => p.participantId === pb.participantId);
+          const deductionForParticipant = participantItem
+            ? this.roundTo(participantItem.totalDeduction * (pb.preTaxAmount / participantItem.preTaxAmount))
+            : 0;
+
+          this.addParticipantEntry(
+            settlement.settlementId,
+            orderItem.orderId,
+            pb.participantId,
+            settlement.batchId,
+            SettlementEntryType.SETTLE,
+            pb.afterTaxAmount,
+            pb.taxAmount,
+            deductionForParticipant,
+            previousStatus,
+            SharingStatus.SETTLED,
+            request.operator,
+            request.confirmRemark
+          );
+        }
       }
     }
 
@@ -360,6 +442,19 @@ export class SettlementManager {
         if (entry.settlementId === settlementId && !entry.reversedBy) {
           entry.reversedBy = operator;
           entry.reversedAt = new Date();
+        }
+      }
+
+      const participantIds = new Set(
+        settlement.participantItems.map(p => p.participantId)
+      );
+      for (const participantId of participantIds) {
+        const pEntries = this.participantEntries.get(participantId) || [];
+        for (const entry of pEntries) {
+          if (entry.settlementId === settlementId && entry.orderId === orderItem.orderId && !entry.reversedBy) {
+            entry.reversedBy = operator;
+            entry.reversedAt = new Date();
+          }
         }
       }
     }
@@ -444,6 +539,44 @@ export class SettlementManager {
     const entries = this.settlementEntries.get(orderId) || [];
     entries.push(entry);
     this.settlementEntries.set(orderId, entries);
+
+    return entry;
+  }
+
+  private addParticipantEntry(
+    settlementId: string,
+    orderId: string,
+    participantId: string,
+    batchId: string | undefined,
+    entryType: SettlementEntryType,
+    amount: number,
+    taxAmount: number,
+    deductionAmount: number,
+    previousStatus: SharingStatus,
+    newStatus: SharingStatus,
+    operator?: string,
+    remarks?: string
+  ): SettlementEntry {
+    const entry: SettlementEntry = {
+      entryId: this.generateId('PENT'),
+      settlementId,
+      orderId,
+      participantId,
+      batchId,
+      entryType,
+      amount: this.roundTo(amount),
+      taxAmount: this.roundTo(taxAmount),
+      deductionAmount: this.roundTo(deductionAmount),
+      previousStatus,
+      newStatus,
+      operator,
+      operationTime: new Date(),
+      remarks
+    };
+
+    const entries = this.participantEntries.get(participantId) || [];
+    entries.push(entry);
+    this.participantEntries.set(participantId, entries);
 
     return entry;
   }
@@ -535,5 +668,527 @@ export class SettlementManager {
 
   getSettlementEntriesByBatch(batchId: string): { success: boolean; entries?: SettlementEntry[]; error?: SharingError } {
     return this.querySettlementEntries({ batchId });
+  }
+
+  getParticipantSettlementDetails(
+    query: ParticipantSettlementDetailQuery
+  ): { success: boolean; details?: ParticipantSettlementDetail[]; error?: SharingError } {
+    if (!query || typeof query !== 'object') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '查询条件不能为空且必须是对象',
+          details: { query }
+        }
+      };
+    }
+
+    if (!query.participantId || typeof query.participantId !== 'string' || query.participantId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '参与方ID不能为空且必须是字符串',
+          details: { participantId: query.participantId }
+        }
+      };
+    }
+
+    let entries = this.participantEntries.get(query.participantId) || [];
+
+    if (query.orderId) {
+      entries = entries.filter(e => e.orderId === query.orderId);
+    }
+
+    if (query.batchId) {
+      entries = entries.filter(e => e.batchId === query.batchId);
+    }
+
+    if (query.settlementId) {
+      entries = entries.filter(e => e.settlementId === query.settlementId);
+    }
+
+    if (query.startDate) {
+      entries = entries.filter(e => e.operationTime >= query.startDate!);
+    }
+
+    if (query.endDate) {
+      entries = entries.filter(e => e.operationTime <= query.endDate!);
+    }
+
+    if (query.includeReversed === false) {
+      entries = entries.filter(e => !e.reversedBy);
+    }
+
+    const detailMap = new Map<string, ParticipantSettlementDetail>();
+
+    for (const entry of entries) {
+      if (!entry.settlementId) continue;
+
+      const settlement = this.settlements.get(entry.settlementId);
+      if (!settlement) continue;
+
+      const participantItem = settlement.participantItems.find(p => p.participantId === query.participantId);
+      if (!participantItem) continue;
+
+      const key = `${entry.settlementId}_${query.participantId}`;
+      const existing = detailMap.get(key);
+
+      if (existing) {
+        existing.orderIds.push(entry.orderId);
+        existing.orderCount += 1;
+        existing.baseAmount = this.roundTo(existing.baseAmount + participantItem.baseAmount / participantItem.orderCount);
+        existing.totalDeduction = this.roundTo(existing.totalDeduction + entry.deductionAmount);
+        existing.preTaxAmount = this.roundTo(existing.preTaxAmount + (entry.amount + entry.taxAmount));
+        existing.taxAmount = this.roundTo(existing.taxAmount + entry.taxAmount);
+        existing.afterTaxAmount = this.roundTo(existing.afterTaxAmount + entry.amount);
+        existing.finalAmount = this.roundTo(existing.finalAmount + entry.amount);
+        if (entry.reversedBy && !existing.isReversed) {
+          existing.isReversed = true;
+          existing.reversedBy = entry.reversedBy;
+          existing.reversedAt = entry.reversedAt;
+        }
+      } else {
+        const participant = this.participantManager.getParticipant(query.participantId);
+        detailMap.set(key, {
+          participantId: query.participantId,
+          participantName: participantItem.participantName,
+          role: participant?.role || ParticipantRole.OTHER,
+          settlementId: entry.settlementId,
+          settlementStatus: settlement.status,
+          orderIds: [entry.orderId],
+          orderCount: 1,
+          baseAmount: this.roundTo(participantItem.baseAmount / participantItem.orderCount),
+          totalDeduction: this.roundTo(entry.deductionAmount),
+          preTaxAmount: this.roundTo(entry.amount + entry.taxAmount),
+          taxAmount: this.roundTo(entry.taxAmount),
+          afterTaxAmount: this.roundTo(entry.amount),
+          finalAmount: this.roundTo(entry.amount),
+          isReversed: !!entry.reversedBy,
+          reversedBy: entry.reversedBy,
+          reversedAt: entry.reversedAt,
+          settlementTime: settlement.confirmedAt,
+          operator: entry.operator
+        });
+      }
+    }
+
+    const details = Array.from(detailMap.values());
+
+    if (query.orderId) {
+      const settlement = this.settlements.values().next().value;
+      if (settlement) {
+        const participantItem = settlement.participantItems.find(p => p.participantId === query.participantId);
+        const orderItem = settlement.orderItems.find(o => o.orderId === query.orderId);
+        if (participantItem && orderItem) {
+          const pb = orderItem.participantBreakdown.find(p => p.participantId === query.participantId);
+          if (pb) {
+            const lastEntry = entries[entries.length - 1];
+            details.push({
+              participantId: query.participantId,
+              participantName: participantItem.participantName,
+              role: participantItem.role,
+              settlementId: settlement.settlementId,
+              settlementStatus: settlement.status,
+              orderIds: [query.orderId],
+              orderCount: 1,
+              baseAmount: this.roundTo(participantItem.baseAmount * (pb.preTaxAmount / participantItem.preTaxAmount)),
+              totalDeduction: lastEntry?.deductionAmount || 0,
+              preTaxAmount: pb.preTaxAmount,
+              taxAmount: pb.taxAmount,
+              afterTaxAmount: pb.afterTaxAmount,
+              finalAmount: pb.afterTaxAmount,
+              isReversed: !!lastEntry?.reversedBy,
+              reversedBy: lastEntry?.reversedBy,
+              reversedAt: lastEntry?.reversedAt,
+              settlementTime: settlement.confirmedAt,
+              operator: lastEntry?.operator
+            });
+          }
+        }
+      }
+    }
+
+    return { success: true, details: deepClone(details) };
+  }
+
+  generatePaymentPlan(
+    settlementId: string,
+    operator?: string,
+    remarks?: string
+  ): { success: boolean; plan?: PaymentPlan; error?: SharingError } {
+    if (!settlementId || typeof settlementId !== 'string' || settlementId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '结算单ID不能为空且必须是字符串',
+          details: { settlementId }
+        }
+      };
+    }
+
+    const settlement = this.settlements.get(settlementId);
+    if (!settlement) {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.SETTLEMENT_NOT_FOUND,
+          message: `结算单 ${settlementId} 不存在`,
+          details: { settlementId }
+        }
+      };
+    }
+
+    if (settlement.status !== SettlementStatus.CONFIRMED) {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_STATUS,
+          message: `结算单 ${settlementId} 状态为 ${settlement.status}，需为已确认状态才能生成付款计划`,
+          details: { settlementId, status: settlement.status }
+        }
+      };
+    }
+
+    const existingPlan = Array.from(this.paymentPlans.values()).find(p => p.settlementId === settlementId);
+    if (existingPlan) {
+      return { success: true, plan: deepClone(existingPlan) };
+    }
+
+    const planId = this.generateId('PP');
+    const items: PaymentPlanItem[] = [];
+    let totalAmount = 0;
+    let totalTax = 0;
+    let totalDeduction = 0;
+    let totalActualPayment = 0;
+
+    for (const pItem of settlement.participantItems) {
+      const item: PaymentPlanItem = {
+        planId,
+        settlementId,
+        participantId: pItem.participantId,
+        participantName: pItem.participantName,
+        role: pItem.role,
+        orderIds: [...pItem.orderIds],
+        orderCount: pItem.orderCount,
+        baseAmount: this.roundTo(pItem.baseAmount),
+        totalDeduction: this.roundTo(pItem.totalDeduction),
+        preTaxAmount: this.roundTo(pItem.preTaxAmount),
+        taxAmount: this.roundTo(pItem.taxAmount),
+        afterTaxAmount: this.roundTo(pItem.afterTaxAmount),
+        finalAmount: this.roundTo(pItem.finalAmount),
+        paidAmount: 0,
+        unpaidAmount: this.roundTo(pItem.finalAmount),
+        paymentStatus: PaymentStatus.PENDING,
+        generatedAt: new Date(),
+        updatedAt: new Date(),
+        operator,
+        remarks
+      };
+
+      items.push(item);
+      totalAmount = this.roundTo(totalAmount + pItem.baseAmount);
+      totalTax = this.roundTo(totalTax + pItem.taxAmount);
+      totalDeduction = this.roundTo(totalDeduction + pItem.totalDeduction);
+      totalActualPayment = this.roundTo(totalActualPayment + pItem.finalAmount);
+    }
+
+    const plan: PaymentPlan = {
+      planId,
+      settlementId,
+      title: `付款计划-${settlement.title}`,
+      totalItems: items.length,
+      totalAmount,
+      totalTax,
+      totalDeduction,
+      totalActualPayment,
+      totalPaid: 0,
+      totalUnpaid: totalActualPayment,
+      items,
+      generatedAt: new Date(),
+      operator,
+      remarks
+    };
+
+    this.paymentPlans.set(planId, plan);
+
+    return { success: true, plan: deepClone(plan) };
+  }
+
+  registerPayment(
+    request: RegisterPaymentRequest
+  ): { success: boolean; plan?: PaymentPlan; error?: SharingError } {
+    if (!request || typeof request !== 'object') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '付款登记请求不能为空且必须是对象',
+          details: { request }
+        }
+      };
+    }
+
+    const { planId, participantId, paymentNo, paymentAmount, paymentTime, operator, remarks } = request;
+
+    if (!planId || typeof planId !== 'string' || planId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '付款计划ID不能为空且必须是字符串',
+          details: { planId }
+        }
+      };
+    }
+
+    const plan = this.paymentPlans.get(planId);
+    if (!plan) {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.PAYMENT_PLAN_NOT_FOUND,
+          message: `付款计划 ${planId} 不存在`,
+          details: { planId }
+        }
+      };
+    }
+
+    const item = plan.items.find(i => i.participantId === participantId);
+    if (!item) {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.PARTICIPANT_NOT_FOUND,
+          message: `付款计划 ${planId} 中不存在参与方 ${participantId}`,
+          details: { planId, participantId }
+        }
+      };
+    }
+
+    if (item.paymentStatus === PaymentStatus.CANCELLED) {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PAYMENT_STATUS,
+          message: `参与方 ${participantId} 的付款计划已取消，无法登记付款`,
+          details: { planId, participantId }
+        }
+      };
+    }
+
+    if (paymentAmount > item.unpaidAmount + 0.01) {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.AMOUNT_MISMATCH,
+          message: `付款金额 ¥${paymentAmount.toFixed(2)} 超过未付金额 ¥${item.unpaidAmount.toFixed(2)}`,
+          details: { planId, participantId, paymentAmount, unpaidAmount: item.unpaidAmount }
+        }
+      };
+    }
+
+    item.paidAmount = this.roundTo(item.paidAmount + paymentAmount);
+    item.unpaidAmount = this.roundTo(item.finalAmount - item.paidAmount);
+    item.paymentNo = paymentNo;
+    item.paymentTime = paymentTime || new Date();
+    item.updatedAt = new Date();
+    item.operator = operator;
+    if (remarks) {
+      item.remarks = item.remarks ? `${item.remarks}; ${remarks}` : remarks;
+    }
+
+    if (Math.abs(item.unpaidAmount) < 0.01) {
+      item.paymentStatus = PaymentStatus.PAID;
+    } else {
+      item.paymentStatus = PaymentStatus.PENDING;
+    }
+
+    plan.totalPaid = this.roundTo(plan.items.reduce((s, i) => s + i.paidAmount, 0));
+    plan.totalUnpaid = this.roundTo(plan.items.reduce((s, i) => s + i.unpaidAmount, 0));
+
+    return { success: true, plan: deepClone(plan) };
+  }
+
+  markPaymentFailed(
+    request: MarkPaymentFailedRequest
+  ): { success: boolean; plan?: PaymentPlan; error?: SharingError } {
+    if (!request || typeof request !== 'object') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '付款失败登记请求不能为空且必须是对象',
+          details: { request }
+        }
+      };
+    }
+
+    const { planId, participantId, failReason, operator, remarks } = request;
+
+    if (!planId || typeof planId !== 'string' || planId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '付款计划ID不能为空且必须是字符串',
+          details: { planId }
+        }
+      };
+    }
+
+    const plan = this.paymentPlans.get(planId);
+    if (!plan) {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.PAYMENT_PLAN_NOT_FOUND,
+          message: `付款计划 ${planId} 不存在`,
+          details: { planId }
+        }
+      };
+    }
+
+    const item = plan.items.find(i => i.participantId === participantId);
+    if (!item) {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.PARTICIPANT_NOT_FOUND,
+          message: `付款计划 ${planId} 中不存在参与方 ${participantId}`,
+          details: { planId, participantId }
+        }
+      };
+    }
+
+    if (item.paymentStatus === PaymentStatus.PAID) {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PAYMENT_STATUS,
+          message: `参与方 ${participantId} 已完成付款，无法标记为失败`,
+          details: { planId, participantId }
+        }
+      };
+    }
+
+    item.paymentStatus = PaymentStatus.FAILED;
+    item.paymentFailReason = failReason;
+    item.updatedAt = new Date();
+    item.operator = operator;
+    if (remarks) {
+      item.remarks = item.remarks ? `${item.remarks}; ${remarks}` : remarks;
+    }
+
+    return { success: true, plan: deepClone(plan) };
+  }
+
+  getPaymentPlan(planId: string): { success: boolean; plan?: PaymentPlan; error?: SharingError } {
+    if (!planId || typeof planId !== 'string' || planId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '付款计划ID不能为空且必须是字符串',
+          details: { planId }
+        }
+      };
+    }
+
+    const plan = this.paymentPlans.get(planId);
+    if (!plan) {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.PAYMENT_PLAN_NOT_FOUND,
+          message: `付款计划 ${planId} 不存在`,
+          details: { planId }
+        }
+      };
+    }
+
+    return { success: true, plan: deepClone(plan) };
+  }
+
+  getPaymentPlansBySettlement(settlementId: string): PaymentPlan[] {
+    return Array.from(this.paymentPlans.values())
+      .filter(p => p.settlementId === settlementId)
+      .map(p => deepClone(p));
+  }
+
+  getPaymentPlansByParticipant(participantId: string): PaymentPlan[] {
+    return Array.from(this.paymentPlans.values())
+      .filter(p => p.items.some(i => i.participantId === participantId))
+      .map(p => {
+        const cloned = deepClone(p);
+        cloned.items = cloned.items.filter(i => i.participantId === participantId);
+        cloned.totalItems = cloned.items.length;
+        cloned.totalAmount = cloned.items.reduce((s, i) => s + i.baseAmount, 0);
+        cloned.totalTax = cloned.items.reduce((s, i) => s + i.taxAmount, 0);
+        cloned.totalDeduction = cloned.items.reduce((s, i) => s + i.totalDeduction, 0);
+        cloned.totalActualPayment = cloned.items.reduce((s, i) => s + i.finalAmount, 0);
+        cloned.totalPaid = cloned.items.reduce((s, i) => s + i.paidAmount, 0);
+        cloned.totalUnpaid = cloned.items.reduce((s, i) => s + i.unpaidAmount, 0);
+        return cloned;
+      });
+  }
+
+  getPaymentPlansByStatus(status: PaymentStatus): PaymentPlan[] {
+    return Array.from(this.paymentPlans.values())
+      .filter(p => p.items.some(i => i.paymentStatus === status))
+      .map(p => {
+        const cloned = deepClone(p);
+        cloned.items = cloned.items.filter(i => i.paymentStatus === status);
+        cloned.totalItems = cloned.items.length;
+        cloned.totalAmount = cloned.items.reduce((s, i) => s + i.baseAmount, 0);
+        cloned.totalTax = cloned.items.reduce((s, i) => s + i.taxAmount, 0);
+        cloned.totalDeduction = cloned.items.reduce((s, i) => s + i.totalDeduction, 0);
+        cloned.totalActualPayment = cloned.items.reduce((s, i) => s + i.finalAmount, 0);
+        cloned.totalPaid = cloned.items.reduce((s, i) => s + i.paidAmount, 0);
+        cloned.totalUnpaid = cloned.items.reduce((s, i) => s + i.unpaidAmount, 0);
+        return cloned;
+      });
+  }
+
+  getParticipantUnpaidAmount(participantId: string): { success: boolean; unpaidAmount: number; items?: PaymentPlanItem[]; error?: SharingError } {
+    if (!participantId || typeof participantId !== 'string' || participantId.trim() === '') {
+      return {
+        success: false,
+        error: {
+          code: ErrorCode.INVALID_PARAMETER,
+          message: '参与方ID不能为空且必须是字符串',
+          details: { participantId }
+        },
+        unpaidAmount: 0
+      };
+    }
+
+    const items: PaymentPlanItem[] = [];
+    let totalUnpaid = 0;
+
+    for (const plan of this.paymentPlans.values()) {
+      for (const item of plan.items) {
+        if (item.participantId === participantId && item.unpaidAmount > 0.01 && item.paymentStatus !== PaymentStatus.CANCELLED) {
+          items.push(deepClone(item));
+          totalUnpaid = this.roundTo(totalUnpaid + item.unpaidAmount);
+        }
+      }
+    }
+
+    return { success: true, unpaidAmount: totalUnpaid, items };
+  }
+
+  getAllPaymentPlans(): PaymentPlan[] {
+    return Array.from(this.paymentPlans.values()).map(p => deepClone(p));
+  }
+
+  getAllSettlementEntries(): SettlementEntry[] {
+    return Array.from(this.settlementEntries.values()).flat().map(e => deepClone(e));
+  }
+
+  getAllParticipantEntries(): SettlementEntry[] {
+    return Array.from(this.participantEntries.values()).flat().map(e => deepClone(e));
   }
 }

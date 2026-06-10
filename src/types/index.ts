@@ -31,7 +31,171 @@ export enum ErrorCode {
   NO_DATA = 'NO_DATA',
   SETTLEMENT_NOT_FOUND = 'SETTLEMENT_NOT_FOUND',
   SETTLEMENT_ALREADY_CONFIRMED = 'SETTLEMENT_ALREADY_CONFIRMED',
-  SETTLEMENT_ENTRY_NOT_FOUND = 'SETTLEMENT_ENTRY_NOT_FOUND'
+  SETTLEMENT_ENTRY_NOT_FOUND = 'SETTLEMENT_ENTRY_NOT_FOUND',
+  SETTLEMENT_EXISTS_FOR_BATCH = 'SETTLEMENT_EXISTS_FOR_BATCH',
+  PAYMENT_PLAN_NOT_FOUND = 'PAYMENT_PLAN_NOT_FOUND',
+  INVALID_PAYMENT_STATUS = 'INVALID_PAYMENT_STATUS',
+  AMOUNT_MISMATCH = 'AMOUNT_MISMATCH'
+}
+
+export enum PaymentStatus {
+  PENDING = 'PENDING',
+  PAID = 'PAID',
+  FAILED = 'FAILED',
+  CANCELLED = 'CANCELLED'
+}
+
+export interface PaymentPlanItem {
+  planId: string;
+  settlementId: string;
+  participantId: string;
+  participantName: string;
+  role: ParticipantRole;
+  orderIds: string[];
+  orderCount: number;
+  baseAmount: number;
+  totalDeduction: number;
+  preTaxAmount: number;
+  taxAmount: number;
+  afterTaxAmount: number;
+  finalAmount: number;
+  paidAmount: number;
+  unpaidAmount: number;
+  paymentStatus: PaymentStatus;
+  paymentNo?: string;
+  paymentTime?: Date;
+  paymentFailReason?: string;
+  generatedAt: Date;
+  updatedAt: Date;
+  operator?: string;
+  remarks?: string;
+}
+
+export interface PaymentPlan {
+  planId: string;
+  settlementId: string;
+  title: string;
+  totalItems: number;
+  totalAmount: number;
+  totalTax: number;
+  totalDeduction: number;
+  totalActualPayment: number;
+  totalPaid: number;
+  totalUnpaid: number;
+  items: PaymentPlanItem[];
+  generatedAt: Date;
+  operator?: string;
+  remarks?: string;
+}
+
+export interface RegisterPaymentRequest {
+  planId: string;
+  participantId: string;
+  paymentNo: string;
+  paymentAmount: number;
+  paymentTime?: Date;
+  operator?: string;
+  remarks?: string;
+}
+
+export interface MarkPaymentFailedRequest {
+  planId: string;
+  participantId: string;
+  failReason: string;
+  operator?: string;
+  remarks?: string;
+}
+
+export interface ParticipantSettlementDetail {
+  participantId: string;
+  participantName: string;
+  role: ParticipantRole;
+  settlementId: string;
+  settlementStatus: SettlementStatus;
+  orderIds: string[];
+  orderCount: number;
+  baseAmount: number;
+  totalDeduction: number;
+  preTaxAmount: number;
+  taxAmount: number;
+  afterTaxAmount: number;
+  finalAmount: number;
+  isReversed: boolean;
+  reversedBy?: string;
+  reversedAt?: Date;
+  settlementTime?: Date;
+  operator?: string;
+}
+
+export interface ParticipantSettlementDetailQuery {
+  participantId: string;
+  orderId?: string;
+  batchId?: string;
+  settlementId?: string;
+  startDate?: Date;
+  endDate?: Date;
+  includeReversed?: boolean;
+}
+
+export interface GenerateSettlementResult {
+  success: boolean;
+  settlement?: SettlementOrder;
+  error?: SharingError;
+  isIdempotent: boolean;
+  isExisting: boolean;
+  existingSettlementStatus?: SettlementStatus;
+  message?: string;
+}
+
+export interface AmountLinkItem {
+  orderId: string;
+  productName: string;
+  orderAmount: number;
+  channelFee: number;
+  serviceFee: number;
+  distributableAmount: number;
+  participantId: string;
+  participantName: string;
+  preTaxAmount: number;
+  taxAmount: number;
+  afterTaxAmount: number;
+  settlementId?: string;
+  settlementStatus?: SettlementStatus;
+  settledAmount?: number;
+  paymentPlanId?: string;
+  paymentStatus?: PaymentStatus;
+  paidAmount?: number;
+  unpaidAmount?: number;
+  paymentNo?: string;
+  paymentTime?: Date;
+}
+
+export interface AmountLinkSummary {
+  totalOrders: number;
+  totalOrderAmount: number;
+  totalChannelFee: number;
+  totalServiceFee: number;
+  totalDistributable: number;
+  totalPreTax: number;
+  totalTax: number;
+  totalAfterTax: number;
+  totalSettled: number;
+  totalUnsettled: number;
+  totalPaid: number;
+  totalUnpaid: number;
+  verification: {
+    distributableMatches: boolean;
+    settlementMatches: boolean;
+    paymentMatches: boolean;
+    details: string[];
+  };
+}
+
+export interface AmountLinkExportResult {
+  summary: AmountLinkSummary;
+  items: AmountLinkItem[];
+  content: string;
+  generatedAt: Date;
 }
 
 export interface Participant {

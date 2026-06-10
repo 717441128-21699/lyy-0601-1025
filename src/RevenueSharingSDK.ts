@@ -25,8 +25,16 @@ import {
   SettlementEntry,
   SettlementEntryQuery,
   GenerateSettlementRequest,
+  GenerateSettlementResult,
   ConfirmSettlementRequest,
-  RecalculateRequest
+  RecalculateRequest,
+  PaymentPlan,
+  PaymentStatus,
+  RegisterPaymentRequest,
+  MarkPaymentFailedRequest,
+  ParticipantSettlementDetail,
+  ParticipantSettlementDetailQuery,
+  AmountLinkExportResult
 } from './types';
 import { SharingCalculator } from './engine/SharingCalculator';
 import { ParticipantManager } from './managers/ParticipantManager';
@@ -209,10 +217,10 @@ export class RevenueSharingSDK {
     return this.failure(result.error!);
   }
 
-  generateSettlement(request: GenerateSettlementRequest): SharingResponse<{ settlement: SettlementOrder; isIdempotent: boolean }> {
+  generateSettlement(request: GenerateSettlementRequest): SharingResponse<GenerateSettlementResult> {
     const result = this.settlementManager.generateSettlement(request);
-    if (result.success && result.settlement) {
-      return this.success({ settlement: result.settlement, isIdempotent: result.isIdempotent });
+    if (result.success) {
+      return this.success(result);
     }
     return this.failure(result.error!);
   }
@@ -292,6 +300,89 @@ export class RevenueSharingSDK {
     emptyMessage?: string
   ): SharingResponse<{ content: string; settlementCount: number; generatedAt: Date }> {
     const result = this.reconciliationManager.exportSettlementSummary(startDate, endDate, batchId, emptyMessage);
+    if (result.success && result.result) {
+      return this.success(result.result);
+    }
+    return this.failure(result.error!);
+  }
+
+  getParticipantSettlementDetails(
+    query: ParticipantSettlementDetailQuery
+  ): SharingResponse<ParticipantSettlementDetail[]> {
+    const result = this.settlementManager.getParticipantSettlementDetails(query);
+    if (result.success && result.details) {
+      return this.success(result.details);
+    }
+    return this.failure(result.error!);
+  }
+
+  generatePaymentPlan(
+    settlementId: string,
+    operator?: string,
+    remarks?: string
+  ): SharingResponse<PaymentPlan> {
+    const result = this.settlementManager.generatePaymentPlan(settlementId, operator, remarks);
+    if (result.success && result.plan) {
+      return this.success(result.plan);
+    }
+    return this.failure(result.error!);
+  }
+
+  registerPayment(request: RegisterPaymentRequest): SharingResponse<PaymentPlan> {
+    const result = this.settlementManager.registerPayment(request);
+    if (result.success && result.plan) {
+      return this.success(result.plan);
+    }
+    return this.failure(result.error!);
+  }
+
+  markPaymentFailed(request: MarkPaymentFailedRequest): SharingResponse<PaymentPlan> {
+    const result = this.settlementManager.markPaymentFailed(request);
+    if (result.success && result.plan) {
+      return this.success(result.plan);
+    }
+    return this.failure(result.error!);
+  }
+
+  getPaymentPlan(planId: string): SharingResponse<PaymentPlan> {
+    const result = this.settlementManager.getPaymentPlan(planId);
+    if (result.success && result.plan) {
+      return this.success(result.plan);
+    }
+    return this.failure(result.error!);
+  }
+
+  getPaymentPlansBySettlement(settlementId: string): SharingResponse<PaymentPlan[]> {
+    return this.success(this.settlementManager.getPaymentPlansBySettlement(settlementId));
+  }
+
+  getPaymentPlansByParticipant(participantId: string): SharingResponse<PaymentPlan[]> {
+    return this.success(this.settlementManager.getPaymentPlansByParticipant(participantId));
+  }
+
+  getPaymentPlansByStatus(status: PaymentStatus): SharingResponse<PaymentPlan[]> {
+    return this.success(this.settlementManager.getPaymentPlansByStatus(status));
+  }
+
+  getParticipantUnpaidAmount(participantId: string): SharingResponse<{ unpaidAmount: number; items?: PaymentPlan['items'] }> {
+    const result = this.settlementManager.getParticipantUnpaidAmount(participantId);
+    if (result.success) {
+      return this.success({ unpaidAmount: result.unpaidAmount, items: result.items });
+    }
+    return this.failure(result.error!);
+  }
+
+  getAllPaymentPlans(): SharingResponse<PaymentPlan[]> {
+    return this.success(this.settlementManager.getAllPaymentPlans());
+  }
+
+  exportAmountLink(
+    startDate: Date,
+    endDate: Date,
+    batchId?: string,
+    emptyMessage?: string
+  ): SharingResponse<AmountLinkExportResult> {
+    const result = this.reconciliationManager.exportAmountLink(startDate, endDate, batchId, emptyMessage);
     if (result.success && result.result) {
       return this.success(result.result);
     }
